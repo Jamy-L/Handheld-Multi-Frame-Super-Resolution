@@ -1,5 +1,11 @@
 uniform bool is_isotropic;
-uniform bool enable_green_diff;
+enum GreenStrengthFloor
+{
+    Off = 0,
+    PairDifference = 1,
+    StdDev = 2
+};
+uniform GreenStrengthFloor green_strength_floor;
 uniform bool noise_correction;
 uniform float2 noise_offset_uv;
 uniform float2 noise_scale_uv;
@@ -15,8 +21,8 @@ float3 rotateStructTensor(float3 T)
     return float3(0.5 * trace + T.z, 0.5 * trace - T.z, 0.5 * (T.y - T.x));
 }
 
-void analyzeStructTensor(float3 tensor, float var_noise, out float2 e1, out float2 e2, out float strength,
-                         out float coherence)
+void analyzeStructTensor(float3 tensor, float var_noise, float green_signal, out float2 e1, out float2 e2,
+                         out float strength, out float coherence)
 {
     float txx = tensor.x;
     float tyy = tensor.y;
@@ -47,12 +53,11 @@ void analyzeStructTensor(float3 tensor, float var_noise, out float2 e1, out floa
     // Wiener shrinkeage for strength only
     if (noise_correction && l1 > 0.0)
         l1 *= l1 / (l1 + var_noise);
-    strength = sqrt(l1);
+    strength = max(sqrt(l1), green_signal);
 }
 
-float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e2, float green_diff)
+float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e2)
 {
-    strength = max(strength, green_diff);
     float inv_sigma_shrink = precision_parameters1.x;
     float inv_sigma_stretch = precision_parameters1.y;
     float inv_sigma_base = precision_parameters1.w;
@@ -78,7 +83,7 @@ float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, Texture2D<float4> noise_lut,
-                       SamplerState noiseSampler, RWTexture2D<float4> out)
+                              SamplerState noiseSampler, RWTexture2D<float4> out)
 {
     uint width, height;
     out.GetDimensions(width, height);
@@ -97,6 +102,8 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
     float luma[3][3];
     float meanLuma = 0.0;
     float green_diff = 0.0;
+    float m0_green = 0.0;
+    float m1_green = 0.0;
 
     for (int y = -1; y <= 1; ++y)
     {
@@ -114,8 +121,13 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
             float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) / 16.0;
             meanLuma += weight * luma[y + 1][x + 1];
             green_diff += abs(rggb.y - rggb.z) * weight;
+            m0_green += rggb.y + rggb.z;
+            m1_green += rggb.y * rggb.y + rggb.z * rggb.z;
         }
     }
+    m0_green /= 18;
+    m1_green /= 18;
+    float green_var = m1_green - m0_green * m0_green;
 
     float tnene = 0.;
     float tsese = 0.;
@@ -140,11 +152,32 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
     {
         float2 noiseUV = (float2(meanLuma, 1.0) - noise_offset_uv) * noise_scale_uv;
         float4 noiseParam = noise_lut.SampleLevel(noiseSampler, noiseUV, 0.0);
-        var_noise_luma = noiseParam.x;
+        var_noise_luma = noiseParam.y;
         if (green_diff > 0.0)
-            green_diff *= green_diff / (green_diff + noiseParam.y);
+            green_diff *= green_diff / (green_diff + noiseParam.x);
+        if (green_strength_floor == GreenStrengthFloor::StdDev)
+        {
+            float2 greenUV = (float2(m0_green, 2.0) - noise_offset_uv) * noise_scale_uv;
+            float greenNoiseMSE =
+                2. *
+                noise_lut.SampleLevel(noiseSampler, greenUV, 0.0).y; // x2 because the LUT gives for two averaged greens
+            green_var = max(green_var, greenNoiseMSE);
+        }
     }
-    analyzeStructTensor(structTensor, var_noise_luma, e1, e2, strength, coherence);
-    float3 precisionMatrix = buildPrecisionMatrix(strength, coherence, e1, e2, enable_green_diff ? green_diff : 0.0);
+    float green_std = sqrt(max(0.0, green_var));
+    float green_signal = 0.0;
+    switch (green_strength_floor)
+    {
+    case GreenStrengthFloor::Off:
+        break;
+    case GreenStrengthFloor::PairDifference:
+        green_signal = green_diff;
+        break;
+    case GreenStrengthFloor::StdDev:
+        green_signal = green_std;
+        break;
+    }
+    analyzeStructTensor(structTensor, var_noise_luma, green_signal, e1, e2, strength, coherence);
+    float3 precisionMatrix = buildPrecisionMatrix(strength, coherence, e1, e2);
     out[outTexel] = float4(precisionMatrix, 0.0);
 }

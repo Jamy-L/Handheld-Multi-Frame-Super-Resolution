@@ -9,14 +9,15 @@ from .noise_profile import expand_noise_profile_to_rgbg
 
 
 def create_zero_noise_lut(device):
-    return _upload_noise_lut(device, np.zeros((2, 10, 4), dtype=np.float32))
+    return _upload_noise_lut(device, np.zeros((3, 10, 4), dtype=np.float32))
 
 
 def load_noise_lut(device, path: Path, expected_alpha=None, expected_beta=None):
     with np.load(path, allow_pickle=False) as archive:
-        if archive["format_version"].item() != 2:
+        version = archive["format_version"].item()
+        if version not in (2, 3):
             raise ValueError(
-                "expected a version 2 noise LUT; regenerate with monte_carlo"
+                "expected a version 2 or 3 noise LUT; regenerate with monte_carlo"
             )
         grid = archive["brightness"]
         points = grid.size
@@ -32,9 +33,10 @@ def load_noise_lut(device, path: Path, expected_alpha=None, expected_beta=None):
         ):
             raise ValueError("noise LUT requires a uniform signal grid from 0 to 1")
         data = archive["texture"]
-        if data.shape != (2, points, 4) or data.dtype != np.float32:
+        rows = 2 if version == 2 else 3
+        if data.shape != (rows, points, 4) or data.dtype != np.float32:
             raise ValueError(
-                f"noise LUT texture must be float32 with shape (2, {points}, 4)"
+                f"noise LUT texture must be float32 with shape ({rows}, {points}, 4)"
             )
         if not np.isfinite(data).all() or np.any(data < 0):
             raise ValueError("noise LUT statistics must be finite and nonnegative")
@@ -49,6 +51,9 @@ def load_noise_lut(device, path: Path, expected_alpha=None, expected_beta=None):
                 ):
                     raise ValueError(f"noise LUT {key} does not match the burst")
 
+    if rows == 2:
+        # Legacy LUTs have no RGB MSE row. A zero floor preserves their behavior.
+        data = np.pad(data, ((0, 1), (0, 0), (0, 0)))
     return _upload_noise_lut(device, data)
 
 
@@ -56,7 +61,7 @@ def _upload_noise_lut(device, data):
     points = data.shape[1]
     texture = device.create_texture(
         width=points,
-        height=2,
+        height=data.shape[0],
         mip_count=1,
         format=spy.Format.rgba32_float,
         usage=spy.TextureUsage.shader_resource,
@@ -70,7 +75,7 @@ def _upload_noise_lut(device, data):
         label="noise_estimates",
     )
     # Flow convention: uv = ((signal, row) - offset) * scale.
-    # Use row = 0 or 1 only. Signal between 0 and 1. sampling signal = 0 or 1 will return the exact curve extremity.
+    # Map integer rows to texel centers.
     offset = (-0.5 / (points - 1), -0.5)
-    scale = ((points - 1) / points, 0.5)
+    scale = ((points - 1) / points, 1 / data.shape[0])
     return texture, offset, scale

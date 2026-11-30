@@ -6,6 +6,9 @@ import slangpy as spy
 
 from .config import Config, CovarianceType
 
+# Matches GreenStrengthFloor in precision_matrices.slang.
+_GREEN_STRENGTH_FLOOR_IDS = {"off": 0, "pair_difference": 1, "stddev": 2}
+
 SEL_HARD_THRESHOLD = 0
 SEL_LINEAR = 1
 
@@ -41,7 +44,9 @@ def estimate_precision_matrices(
         thread_count=[precision_matrices.width, precision_matrices.height, 1],
         vars={
             "is_isotropic": config.merging.covariance_type == CovarianceType.ISO,
-            "enable_green_diff": config.merging.covariance.enable_green_diff,
+            "green_strength_floor": _GREEN_STRENGTH_FLOOR_IDS[
+                config.merging.covariance.green_strength_floor
+            ],
             "noise_correction": config.merging.covariance.noise_correction,
             "noise_offset_uv": spy.float2(*noise_offset_uv),
             "noise_scale_uv": spy.float2(*noise_scale_uv),
