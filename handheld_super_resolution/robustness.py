@@ -178,17 +178,18 @@ def mask_dilation(
         format=rejection_mask.format,
         usage=spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access,
     )
-    shader = Path(__file__).resolve().parent / "shaders" / "5x5min.slang"
+    shader = Path(__file__).resolve().parent / "shaders" / "rejection_mask_dilation.slang"
     if accumulated_rejection is None:
-        entry_point = "min5x5"
+        entry_point = "dilateRejectionMask"
         bindings = {}
     else:
-        entry_point = "min5x5AndAccumulate"
+        entry_point = "dilateRejectionMaskAndAccumulate"
         bindings = {"accumulated_rejection": accumulated_rejection}
     program = device.load_program(str(shader), [entry_point])
     kernel = device.create_compute_kernel(program)
     kernel.dispatch(
         thread_count=[output.width, output.height, 1],
+        softDilation=config.robustness.rejection_mask_dilation == "soft_dilation",
         source=rejection_mask,
         out=output,
         **bindings,

@@ -167,6 +167,9 @@ class RobustnessConfig:
         LocalStatsWarpFilter, tyro.conf.EnumChoicesFromValues
     ] = LocalStatsWarpFilter.BIQUADRATIC
 
+    # How to dilate the rejection mask over a 5x5 neighborhood.
+    rejection_mask_dilation: Literal["hard_min", "soft_dilation"] = "hard_min"
+
 
 @dataclass
 class UnblockerConfig:
