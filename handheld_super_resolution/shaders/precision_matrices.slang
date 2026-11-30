@@ -140,7 +140,7 @@ float4 computeStructureTensor(float green1[3][3], float green2[3][3])
     }
     // Greenfull normalisation: 4 times 4 gradients = 16 gradient spots.
     // Green normalisation: 4 times 2 gradient = 8 gradient spots
-    // A green-sit 0.75e
+    // A green-site
     // derivative uses two samples with weights +/-1/2, giving Var[g]/2.
     // GreenFull adds eight red/blue sites. Their four weights of magnitude
     // 1/2 give Var[g], so the mean coefficient is (8 * 0.5 + 8 * 1) / 16 = 12/16 = 0.75.
