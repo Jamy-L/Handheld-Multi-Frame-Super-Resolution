@@ -185,9 +185,9 @@ _COVARIANCE_SNR_KNOTS = {
     "sigma_detail": ((8, 0.33), (16, 0.25)),
     "k_denoise": ((6, 5.0), (12, 4.0), (30, 3.0)),
     "D_th": ((1, 0.01), (4, 0.002), (14, 0.001), (30, 0.001)),
-    "D_tr": ((1, 0.02), (3, 0.015), (12, 0.009), (30, 0.006)),
-    "k_stretch": ((16, 4.0),),
-    "k_shrink": ((16, 2.2),),
+    "D_tr": ((1, 0.035), (3, 0.025), (12, 0.015), (30, 0.009)),
+    "k_stretch": ((16, 3.0),),
+    "k_shrink": ((16, 1.5),),
 }
 
 
@@ -202,6 +202,8 @@ class CovarianceConfig:
     k_shrink: SNRBasedFloat = SNR_BASED  # Shrinks sigma_detail across edges
     D_th: SNRBasedFloat = SNR_BASED
     D_tr: SNRBasedFloat = SNR_BASED
+    # Gray uses quad averages. Green uses green sites. Green_full includes red/blue sites.
+    structure_tensor_source: Literal["gray", "green", "green_full"] = "gray"
 
     def resolve_snr(self, snr: float) -> None:
         for name, knots in _COVARIANCE_SNR_KNOTS.items():
@@ -244,9 +246,11 @@ class DebugScales:
     guide_std: tuple[float, float] = (0.0, 0.25)
     robustness: tuple[float, float] = (0.0, 1.0)
     unblocker: tuple[float, float] = (0.0, 1.0)
-    precision_eigenvalue: tuple[float, float] = (0.0, 80.0)
+    precision_eigenvalue: tuple[float, float] = (0.0, 40.0)
     denominator: tuple[float, float] | None = None  # Defaults to 0..5 per burst frame.
-    accumulated_rejection: tuple[float, float] | None = None  # 0..comparison frame count.
+    accumulated_rejection: tuple[float, float] | None = (
+        None  # 0..comparison frame count.
+    )
     flow_max_radius: float = 8.0  # Displacement in alignment-image pixels.
 
 
@@ -340,6 +344,10 @@ class Config:
                     f"image of shape {(height, width)} cannot fit tiles of size {tile}"
                 )
 
-    def resolve_snr(self, snr: float) -> None:
+    def resolve_snr(self, snr: float, n_frames: int = 12) -> None:
+        """Resolve table values for a burst of n_frames, including the reference."""
+        if n_frames < 1:
+            raise ValueError("n_frames must include at least the reference frame")
         self.alignment.resolve_snr(snr)
-        self.merging.covariance.resolve_snr(snr)
+        # The covariance curves are calibrated for a 12-frame burst.
+        self.merging.covariance.resolve_snr(snr * np.sqrt(n_frames / 12))

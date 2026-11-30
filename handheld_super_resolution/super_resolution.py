@@ -405,7 +405,7 @@ def process(burst_path: Path | str, config: Config) -> tuple[NDArray, NDArray]:
     else:
         snr = config.force_snr
 
-    config.resolve_snr(snr)
+    config.resolve_snr(snr, n_frames=1 + len(raw_comp))
 
     config.validate_alignment_shape(ref_raw.shape)
 
