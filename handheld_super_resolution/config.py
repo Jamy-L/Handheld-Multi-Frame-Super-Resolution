@@ -193,7 +193,8 @@ _COVARIANCE_SNR_KNOTS = {
 
 @dataclass
 class CovarianceConfig:
-    enable_green_diff: bool = True  # Use Bayer green disagreement as a floor on steerable covariance strength.
+    # Green statistic used as a floor on structure-tensor strength.
+    green_strength_floor: Literal["off", "pair_difference", "stddev"] = "stddev"
     noise_correction: bool = True
     sigma_detail: SNRBasedFloat = SNR_BASED  # Smallest sigma
     k_denoise: SNRBasedFloat = SNR_BASED  # Multiplier to enlarge sigma
@@ -237,6 +238,19 @@ class PostprocessingConfig:
 
 
 @dataclass
+class DebugScales:
+    """Display ranges for debug PNGs. Values outside the range saturate."""
+
+    guide_std: tuple[float, float] = (0.0, 0.25)
+    robustness: tuple[float, float] = (0.0, 1.0)
+    unblocker: tuple[float, float] = (0.0, 1.0)
+    precision_eigenvalue: tuple[float, float] = (0.0, 80.0)
+    denominator: tuple[float, float] | None = None  # Defaults to 0..5 per burst frame.
+    accumulated_rejection: tuple[float, float] | None = None  # 0..comparison frame count.
+    flow_max_radius: float = 8.0  # Displacement in alignment-image pixels.
+
+
+@dataclass
 class Config:
     """Configuration for the handheld multi-frame super-resolution pipeline."""
 
@@ -258,6 +272,8 @@ class Config:
     """Zero-based adapter index on the selected backend (default: let SlangPy choose)."""
 
     unblocker: UnblockerConfig = field(default_factory=UnblockerConfig)
+
+    debug_scales: DebugScales = field(default_factory=DebugScales)
 
     @property
     def requires_noise_lut(self) -> bool:

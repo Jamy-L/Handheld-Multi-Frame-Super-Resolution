@@ -152,7 +152,7 @@ def compute_robustness(
 
     if debug_writer is not None:
         r = rejection_mask.to_numpy()
-        debug_writer.write_scalar("robustness", r, value_range=(0.0, 1.0))
+        debug_writer.write_scalar("robustness", r, value_range=config.debug_scales.robustness)
 
     rejection_mask = mask_dilation(
         rejection_mask, config, accumulated_rejection=accumulated_rejection
@@ -160,7 +160,7 @@ def compute_robustness(
 
     if debug_writer is not None:
         r = rejection_mask.to_numpy()
-        debug_writer.write_scalar("robustness_dilated", r, value_range=(0.0, 1.0))
+        debug_writer.write_scalar("robustness_dilated", r, value_range=config.debug_scales.robustness)
 
     return rejection_mask
 

@@ -30,9 +30,8 @@ def compute_unblocker_texture(
         score = np.zeros((max(1, rows), max(1, cols)), dtype=DEFAULT_NUMPY_FLOAT_TYPE)
 
     if debug_writer is not None:
-        upper = score[np.isfinite(score)].max(initial=0.0)
         debug_writer.write_scalar(
-            "unblocker", score, (0.0, float(upper) or 1.0), cv2.COLORMAP_MAGMA
+            "unblocker", score, config.debug_scales.unblocker, cv2.COLORMAP_MAGMA
         )
 
     # Each texel is centered on an 8x8 tile. Clamp sampling over cropped edges.

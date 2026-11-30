@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from .config import DebugScales
 from .utils_image import apply_orientation, rggb_to_cfa
 
 RGBColor = tuple[int, int, int]
@@ -29,7 +30,11 @@ class DebugWriter:
         *,
         cfa: NDArray | None = None,
         orientation: int = 1,
+        scales: DebugScales | None = None,
     ) -> None:
+        self.scales = scales or DebugScales()
+        if not np.isfinite(self.scales.flow_max_radius) or self.scales.flow_max_radius <= 0:
+            raise ValueError("flow_max_radius must be finite and positive")
         self.root = Path(root)
         self.cfa = cfa
         self.orientation = orientation
@@ -78,7 +83,7 @@ class DebugWriter:
         bgr = cv2.applyColorMap(grayscale, colormap)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         self._paint_invalid(rgb, nan_mask, pos_inf_mask, neg_inf_mask)
-        return self._write(category, rgb)
+        return self._write(category, rgb, legend=(value_range, colormap))
 
     def write_local_stats(self, guide: NDArray, *, reference: bool = False) -> None:
         prefix = "ref_" if reference else ""
@@ -87,8 +92,7 @@ class DebugWriter:
         frame = np.stack((y - cg + co, y + cg, y - cg - co), axis=-1)
         self.write_rgb(f"{prefix}rgb_guides", frame)
         std = guide[..., 3]
-        upper = std[np.isfinite(std)].max(initial=0.0)
-        self.write_scalar(f"{prefix}guide_std", std, value_range=(0.0, upper or 1.0))
+        self.write_scalar(f"{prefix}guide_std", std, value_range=self.scales.guide_std)
 
     def write_scalar_channels(
         self,
@@ -147,15 +151,15 @@ class DebugWriter:
         largest = (xx + yy + gap) / 2
         for mask, marker in zip(invalid, (np.nan, np.inf, -np.inf)):
             largest[mask] = marker
-        upper = largest[np.isfinite(largest)].max(initial=0) or 1.0
-        strength_path = self.write_scalar(f"{category}_eigenvalue", largest, (0, upper))
+        bounds = self.scales.precision_eigenvalue
+        strength_path = self.write_scalar(f"{category}_eigenvalue", largest, bounds)
 
         # Twice the principal-axis angle maps the half-turn onto the full hue wheel.
         hue = np.mod(np.arctan2(2 * xy, xx - yy), 2 * np.pi)
         hsv = np.empty((*largest.shape, 3), dtype=np.uint8)
         hsv[..., 0] = np.floor(hue * (180 / (2 * np.pi))) % 180
         hsv[..., 1] = np.where(gap > 0, 255, 0)
-        hsv[..., 2] = self._to_uint8(largest, 0, upper)
+        hsv[..., 2] = self._to_uint8(largest, *bounds)
         rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
         self._paint_invalid(rgb, *invalid)
         return strength_path, self._write(f"{category}_direction", rgb)
@@ -163,7 +167,7 @@ class DebugWriter:
     def write_flow(self, category: str, flow: NDArray) -> Path:
         """Render a ``(dx, dy)`` flow field with the conventional HSV map.
 
-        Direction is encoded as hue and per-frame normalized magnitude as
+        Direction is encoded as hue and magnitude relative to flow_max_radius as
         brightness. Zero motion is black.
         """
         flow = np.asarray(flow)
@@ -179,11 +183,7 @@ class DebugWriter:
         hsv = np.zeros((*flow.shape[:2], 3), dtype=np.uint8)
         hsv[..., 0] = np.floor(np.mod(angle, 360) / 2).astype(np.uint8)
         hsv[..., 1] = 255
-        max_magnitude = float(np.max(magnitude)) if magnitude.size else 0
-        if max_magnitude > 0:
-            hsv[..., 2] = np.round(
-                np.clip(magnitude / max_magnitude, 0, 1) * 255
-            ).astype(np.uint8)
+        hsv[..., 2] = self._to_uint8(magnitude, 0, self.scales.flow_max_radius)
 
         rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
         self._paint_invalid(rgb, nan_mask, pos_inf_mask, neg_inf_mask)
@@ -241,15 +241,42 @@ class DebugWriter:
         rgb[pos_inf_mask] = POS_INF_COLOR
         rgb[neg_inf_mask] = NEG_INF_COLOR
 
-    def _write(self, category: str, rgb: NDArray) -> Path:
+    def _write(
+        self, category: str, rgb: NDArray,
+        legend: tuple[tuple[float, float], int] | None = None,
+    ) -> Path:
         path = self._frame_path(category)
         if self.cfa is not None:
             rgb = np.moveaxis(rggb_to_cfa(np.moveaxis(rgb, -1, 0), self.cfa), 0, -1)
         rgb = apply_orientation(rgb, self.orientation)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        if legend is not None:
+            bgr = self._append_colorbar(bgr, *legend)
         if not cv2.imwrite(str(path), bgr):
             raise OSError(f"Could not write debug frame to {path}")
         return path
+
+    @staticmethod
+    def _append_colorbar(bgr: NDArray, bounds: tuple[float, float], colormap: int) -> NDArray:
+        height, width = bgr.shape[:2]
+        canvas_height = max(height, 72)
+        top, bottom = 10, canvas_height - 11
+        ramp = np.linspace(255, 0, bottom - top + 1).round().astype(np.uint8)
+        bar = cv2.applyColorMap(ramp[:, None], colormap)
+        lower, upper = bounds
+        labels = [
+            (top, upper), ((top + bottom) // 2, (upper + lower) / 2), (bottom, lower)
+        ]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        ticks = [(y, f"{value:.4g}") for y, value in labels]
+        label_width = max(cv2.getTextSize(label, font, 0.45, 1)[0][0] for _, label in ticks)
+        canvas = np.zeros((canvas_height, width + 32 + label_width, 3), dtype=np.uint8)
+        canvas[:height, :width] = bgr
+        canvas[top:bottom + 1, width + 6:width + 20] = bar
+        for y, label in ticks:
+            cv2.putText(canvas, label, (width + 25, y + 4), font, 0.45,
+                        (255, 255, 255), 1, cv2.LINE_AA)
+        return canvas
 
     def _frame_path(self, category: str) -> Path:
         if self.frame_id < 0:

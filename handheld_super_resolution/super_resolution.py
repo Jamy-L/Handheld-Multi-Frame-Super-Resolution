@@ -80,7 +80,7 @@ def main(
     im_time = 0.0
 
     debug_writer = (
-        DebugWriter(cfa=source_cfa, orientation=orientation) if config.debug else None
+        DebugWriter(cfa=source_cfa, orientation=orientation, scales=config.debug_scales) if config.debug else None
     )
     if debug_writer is not None:
         # The fixed reference pyramid shares frame 0 with the first comparison.
@@ -301,11 +301,14 @@ def main(
 
     accumulated = accumulated_rejection.to_numpy()
     if debug_writer is not None:
-        debug_writer.write_scalar_channels("den", den, ("r", "g", "b"))
+        debug_writer.write_scalar_channels(
+            "den", den, ("r", "g", "b"),
+            config.debug_scales.denominator or (0.0, 5.0 * (1 + len(comp_imgs))),
+        )
         debug_writer.write_scalar(
             "accumulated_rejection",
             accumulated,
-            value_range=(0.0, float(max(1, len(comp_imgs)))),
+            value_range=config.debug_scales.accumulated_rejection or (0.0, float(max(1, len(comp_imgs)))),
         )
 
     if verbose:
