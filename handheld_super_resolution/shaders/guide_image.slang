@@ -46,7 +46,7 @@ void computeGuide(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, RW
             float wy = y == 0. ? .5 : .25;
             float w = wx * wy;
             avg_rgb += rgb * w;
-            green_differences += abs(rggb.y-rggb.z) * w;
+            green_differences += abs(rggb.y - rggb.z) * w;
         }
     }
     m0 /= 9.;
@@ -56,12 +56,12 @@ void computeGuide(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, RW
     float std = sqrt(var) / 3.;
 
     std = max(std, green_differences);
-    avg_rgb = RGBToYCoCg(avg_rgb);
+    float3 avg_ycocg = RGBToYCoCg(avg_rgb);
 
     // Blend the YCoCg with a green only variant, depending on how strong the green gradients are.
     float3 greens = float3(0.5 * avg_rgb.y, 0., 0.);
     float green_diff_impact = min(1.0, k_green_diff_impact * green_differences);
-    float3 reference_color = lerp(avg_rgb, greens, green_diff_impact);
+    float3 reference_color = lerp(avg_ycocg, greens, green_diff_impact);
 
     out[outTexel] = float4(reference_color, std);
 }
