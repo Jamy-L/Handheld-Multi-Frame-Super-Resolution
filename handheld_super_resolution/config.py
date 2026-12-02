@@ -195,15 +195,17 @@ _COVARIANCE_SNR_KNOTS = {
 class CovarianceConfig:
     # Green statistic used as a floor on structure-tensor strength.
     green_strength_floor: Literal["off", "pair_difference", "stddev"] = "stddev"
-    noise_correction: bool = True
+    noise_correction: bool = (
+        True  # Apply the Wiener shrinking on the dominant eigenvalue
+    )
     sigma_detail: SNRBasedFloat = SNR_BASED  # Smallest sigma
     k_denoise: SNRBasedFloat = SNR_BASED  # Multiplier to enlarge sigma
     k_stretch: SNRBasedFloat = SNR_BASED  # Stretches sigma_detail along edges
     k_shrink: SNRBasedFloat = SNR_BASED  # Shrinks sigma_detail across edges
     D_th: SNRBasedFloat = SNR_BASED
     D_tr: SNRBasedFloat = SNR_BASED
-    # Gray uses quad averages. Green uses green sites. Green_full includes red/blue sites.
-    structure_tensor_source: Literal["gray", "green", "green_full"] = "gray"
+    # Gray uses quad averages. green_partial uses green sites. green also interpolates at red/blue sites.
+    gradient_source: Literal["gray", "green_partial", "green"] = "green"
 
     def resolve_snr(self, snr: float) -> None:
         for name, knots in _COVARIANCE_SNR_KNOTS.items():

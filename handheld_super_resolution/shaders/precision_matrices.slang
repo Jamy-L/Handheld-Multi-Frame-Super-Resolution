@@ -1,10 +1,10 @@
-enum StructureTensorSource
+enum GradientSource
 {
     Gray = 0,
-    Green = 1,
-    GreenFull = 2
+    GreenPartial = 1,
+    Green = 2
 };
-uniform StructureTensorSource structure_tensor_source;
+uniform GradientSource gradient_source;
 uniform bool is_isotropic;
 enum GreenStrengthFloor
 {
@@ -129,7 +129,7 @@ float4 computeStructureTensor(float green1[3][3], float green2[3][3])
             float g20 = green1[y + 1][x], g21 = green1[y + 1][x + 1];
             float g30 = green2[y + 1][x], g31 = green2[y + 1][x + 1];
 
-            if (structure_tensor_source == StructureTensorSource::GreenFull)
+            if (gradient_source == GradientSource::Green)
             {
                 tensor += diagonalTensor(0.5 * ((g00 - g10) + (g11 - g20)), 0.5 * ((g11 - g00) + (g20 - g10)));
                 tensor += diagonalTensor(0.5 * ((g21 - g31) + (g11 - g20)), 0.5 * ((g21 - g11) + (g31 - g20)));
@@ -142,9 +142,9 @@ float4 computeStructureTensor(float green1[3][3], float green2[3][3])
     // Green normalisation: 4 times 2 gradient = 8 gradient spots
     // A green-site
     // derivative uses two samples with weights +/-1/2, giving Var[g]/2.
-    // GreenFull adds eight red/blue sites. Their four weights of magnitude
+    // Green adds eight red/blue sites. Their four weights of magnitude
     // 1/2 give Var[g], so the mean coefficient is (8 * 0.5 + 8 * 1) / 16 = 12/16 = 0.75.
-    if (structure_tensor_source == StructureTensorSource::GreenFull)
+    if (gradient_source == GradientSource::Green)
         return float4(rotateStructTensor(tensor / 16.0), 0.75);
     return float4(rotateStructTensor(tensor / 8.0), 0.5);
 }
@@ -202,7 +202,7 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
     float green_var = m1_green - m0_green * m0_green;
 
     float4 structTensor;
-    if (structure_tensor_source != StructureTensorSource::Gray)
+    if (gradient_source != GradientSource::Gray)
         structTensor = computeStructureTensor(green1, green2);
     else
         structTensor = computeStructureTensor(luma);
