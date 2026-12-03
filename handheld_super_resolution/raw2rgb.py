@@ -200,19 +200,6 @@ def postprocess(cam_rgb: np.ndarray, dng_stack: DNGStack, config: Config):
 
     postprocessing = config.postprocessing
 
-    if postprocessing.do_white_balance:
-        # RawPy exposes R/G1/B/G2. The SR output has one green channel, so use
-        # G1 as the neutral reference and ignore the duplicate green gain.
-        white_balance = np.asarray(dng_stack.white_balance[:3], dtype=np.float32)
-        if white_balance.shape != (3,) or not np.isfinite(white_balance).all():
-            raise ValueError(f"Invalid camera white balance: {white_balance!r}")
-        if white_balance[1] <= 0:
-            raise ValueError(
-                f"Green white-balance gain must be positive: {white_balance!r}"
-            )
-        white_balance = white_balance / white_balance[1]
-        rgb = rgb * white_balance.reshape(1, 1, 3)
-
     if postprocessing.do_camera_to_linear_srgb:
         rgb = apply_ccm(rgb, dng_stack.camera_to_srgb)
 

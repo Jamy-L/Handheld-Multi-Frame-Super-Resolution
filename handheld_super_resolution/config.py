@@ -161,7 +161,9 @@ class RobustnessConfig:
     R_mult_rgb: float = 0.07  # Multiplier on normalized RGB distance.
     R_mult_green: float = 0.35  # Multiplier on normalized green distance.
     M_th: float = 1e-4  # Minimum local flow variation for boosted rejection.
-    k_var: float = 5.0  # Minimum local variance in multiples of noise variance for boosting.
+    k_var: float = (
+        5.0  # Minimum local variance in multiples of noise variance for boosting.
+    )
     R_boost: float = 6.0  # Extra rejection multiplier when both thresholds are met.
 
     # Filter to use when warping the local image statistics
@@ -170,7 +172,7 @@ class RobustnessConfig:
     ] = LocalStatsWarpFilter.BIQUADRATIC
 
     # How to dilate the rejection mask over a 5x5 neighborhood.
-    rejection_mask_dilation: Literal["hard_min", "soft_dilation"] = "hard_min"
+    rejection_mask_dilation: Literal["hard_min", "soft_dilation"] = "soft_dilation"
 
 
 @dataclass
@@ -235,7 +237,6 @@ class SharpeningConfig:
 @dataclass
 class PostprocessingConfig:
     enabled: bool = True
-    do_white_balance: bool = True
     do_camera_to_linear_srgb: bool = True
     do_srgb_encoding: bool = True
     orientate_image: bool = True

@@ -312,7 +312,7 @@ def save_as_dng(np_img, ref_dng_path, outpath):
     # Deleting tmp.dng if it is already existing
     if os.path.exists(tmp_path):
         os.remove(tmp_path)
-
+    # TODO: The WB is now pre-applied. Make sure to change the dng flags to reflect that.
     #### Overwritting the tiff tags with dng tags, and replacing the .tif extension
     # by .dng
     cmd = [
