@@ -3,12 +3,13 @@
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum, StrEnum
 from fractions import Fraction
-from pathlib import Path
 from pprint import pformat
 from typing import Annotated, Literal
 
 import numpy as np
 import tyro
+
+from .monte_carlo import DEFAULT_POINTS, DEFAULT_SAMPLES_PER_POINT, DEFAULT_SEED
 
 SNR_BASED = "SNR_based"
 SNRBasedFloat = float | Literal["SNR_based"]
@@ -62,9 +63,11 @@ def _format_config_fields(config, indent: int) -> list[str]:
 class NoiseModelConfig:
     """Sensor noise model in EXIF R, G1, B, G2 plane order."""
 
-    lut_path: Path | None = None
     alpha: tuple[float, float, float, float] | None = None
     beta: tuple[float, float, float, float] | None = None
+    points: int = DEFAULT_POINTS  # Uniform square-root signal knots.
+    samples_per_point: int = DEFAULT_SAMPLES_PER_POINT
+    seed: int = DEFAULT_SEED
 
 
 @dataclass
@@ -295,10 +298,6 @@ class Config:
         if (noise.alpha is None) != (noise.beta is None):
             raise ValueError(
                 "Both noise_model.alpha and noise_model.beta must be provided together"
-            )
-        if self.requires_noise_lut and noise.lut_path is None:
-            raise ValueError(
-                "enabled noise correction requires --noise-model.lut-path PATH"
             )
         if self.scale < 1:
             raise ValueError("scale must be >= 1")

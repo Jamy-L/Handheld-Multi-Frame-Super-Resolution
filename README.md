@@ -70,8 +70,7 @@ handheld --impath your_burst --outpath output.png --scale 2
 
 Run `uv run handheld --help` or `handheld --help` to see all the options. The `--debug` flag will dump interesting intermediate results.
 
-When either robustness or covariance noise correction is enabled, you must provide the matching LUT with
-`--noise-model.lut-path data/your_camera_noise.npz` (see below).
+When either robustness or covariance noise correction is enabled, the pipeline generates a noise LUT from the burst's noise profile.
 To obtain the bursts used in the publication, please download the latest release of the repo. It contains the code and two raw bursts of respectively 13 images from [[Bhat et al., ICCV21]](https://arxiv.org/abs/2108.08286) and 20 images from [[Lecouat et al., SIGGRAPH22]](https://arxiv.org/abs/2207.14671). Otherwise specify the path to any burst of raw *.dng* images.
 
 ## DNG output
@@ -139,38 +138,26 @@ handheld --impath test_burst --outpath output.dng
 
 <img src="assets/lut_example.png" width="100%">
 
-Generate the noise lookup table for your sensor, using a representative DNG (or supply --alpha and --beta).
-The default is 10 signal points with 4096 trials each. Override with `--points` and `--samples-per-point`.
+The pipeline generates the noise lookup table in memory using the reference DNG's noise profile or the coefficients supplied with `--noise-model.alpha` and `--noise-model.beta`.
+By default, it uses 10 signal points, 4096 trials per point, and a random seed of 0. Override these with `--noise-model.points`, `--noise-model.samples-per-point`, and `--noise-model.seed`.
+When noise correction is enabled, `--debug` saves the curves to `debug/<run>/noise.diagnostics.png`.
 
-```bash
-# uv
-uv run python -m handheld_super_resolution.monte_carlo \
-  --dng your_image.dng \
-  --output data/noise.npz
+To generate and plot the curves from explicit coefficients in Python:
 
-# pip
-python -m handheld_super_resolution.monte_carlo \
-  --dng your_image.dng \
-  --output data/noise.npz
+```python
+from pathlib import Path
+
+from handheld_super_resolution.monte_carlo import generate_noise_lut, save_diagnostic_plot
+
+alpha = (1.8e-4,)
+beta = (3.2e-6,)
+grid, texture = generate_noise_lut(alpha, beta)
+save_diagnostic_plot(Path("noise"), grid, texture)
 ```
 
-This will also generate the curves as shown above. Once generated, use the LUTs using:
+Pass one coefficient per tuple for all color planes, three in RGB order, or four in R, G1, B, G2 order.
 
-```bash
-# uv
-uv run handheld \
-  --impath test_burst/vk \
-  --outpath output.png \
-  --noise-model.lut-path data/noise.npz
-
-# pip
-handheld \
-  --impath test_burst/vk \
-  --outpath output.png \
-  --noise-model.lut-path data/noise.npz
-```
-
-The loader rejects LUTs made for a different transform or a different DNG noise profile. To run without the correction, pass `--robustness.no-noise-correction --merging.covariance.no-noise-correction`. In this mode you may omit the LUT path.
+To disable both noise corrections, pass `--robustness.no-noise-correction --merging.covariance.no-noise-correction`.
 
 ## About the noise profile
 

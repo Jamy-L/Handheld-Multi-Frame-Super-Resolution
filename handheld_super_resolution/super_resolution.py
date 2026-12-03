@@ -12,7 +12,7 @@ from . import alignment, raw2rgb
 from .config import Config
 from .debug_writer import NAN_COLOR, DebugWriter
 from .merge import merge
-from .noise_lut import create_zero_noise_lut, load_noise_lut
+from .noise_lut import create_noise_lut, create_zero_noise_lut
 from .noise_profile import expand_noise_profile_to_rgbg
 from .precision_matrices import estimate_precision_matrices
 from .robustness import compute_robustness, init_robustness
@@ -129,12 +129,17 @@ def main(
     zero_noise_lut = create_zero_noise_lut(device)
     noise_lut = zero_noise_lut
     if config.requires_noise_lut:
-        assert config.noise_model.lut_path is not None
-        noise_lut = load_noise_lut(
+        if verbose:
+            print("Generating Monte Carlo noise LUT")
+        noise = config.noise_model
+        noise_lut = create_noise_lut(
             device,
-            config.noise_model.lut_path,
-            config.noise_model.alpha,
-            config.noise_model.beta,
+            noise.alpha,
+            noise.beta,
+            points=noise.points,
+            samples_per_point=noise.samples_per_point,
+            seed=noise.seed,
+            diagnostic_path=debug_writer.run_dir / "noise" if debug_writer else None,
         )
     robustness_noise_lut = (
         noise_lut if config.robustness.noise_correction else zero_noise_lut
