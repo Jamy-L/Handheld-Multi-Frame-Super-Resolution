@@ -5,6 +5,7 @@ from pathlib import Path
 import slangpy as spy
 
 from .config import Config, CovarianceType
+from .noise_lut import RGB_NOISE_LUT_ROW
 
 # Matches GradientSource in precision_matrices.slang.
 _GRADIENT_SOURCE_IDS = {"gray": 0, "green_partial": 1, "green": 2}
@@ -43,6 +44,7 @@ def estimate_precision_matrices(
     shader = Path(__file__).resolve().parent / "shaders" / "precision_matrices.slang"
     program = device.load_program(str(shader), ["computePrecisionMatrices"])
     kernel = device.create_compute_kernel(program)
+    rgb_noise_offset_uv = (noise_offset_uv[0], noise_offset_uv[1] - RGB_NOISE_LUT_ROW)
     kernel.dispatch(
         thread_count=[precision_matrices.width, precision_matrices.height, 1],
         vars={
@@ -53,8 +55,7 @@ def estimate_precision_matrices(
             "green_strength_floor": _GREEN_STRENGTH_FLOOR_IDS[
                 config.merging.covariance.green_strength_floor
             ],
-            "noise_correction": config.merging.covariance.noise_correction,
-            "noise_offset_uv": spy.float2(*noise_offset_uv),
+            "noise_offset_uv": spy.float2(*rgb_noise_offset_uv),
             "noise_scale_uv": spy.float2(*noise_scale_uv),
             "precision_parameters1": spy.float4(
                 k_shrink / sigma_detail,  # 1 / sigma_shrink

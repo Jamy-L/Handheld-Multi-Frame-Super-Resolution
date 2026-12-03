@@ -151,15 +151,14 @@ class AlignmentConfig:
 @dataclass
 class RobustnessConfig:
     enabled: bool = True
+    # Use calibrated noise for guide computation and the rejection mask.
     noise_correction: bool = True
-    # Scales green disagreement in the guide-color blend. 0 to disable.
-    k_green_diff_impact: float = 2.0
-    R_mult: float = 1.0  # Multiplier on normalized color distance.
-    R_threshold: float = 0.0  # Offset in the rejection weight's base-2 exponent.
+    # Use the center green when local green variance reaches this multiple of the noise variance.
+    green_variance_threshold: float = 3.0
+    R_mult_rgb: float = 0.07  # Multiplier on normalized RGB distance.
+    R_mult_green: float = 0.35  # Multiplier on normalized green distance.
     M_th: float = 1e-4  # Minimum local flow variation for boosted rejection.
-    k_std: float = (
-        5.0  # Minimum local standard deviation in multiples of noise std for boosting.
-    )
+    k_var: float = 5.0  # Minimum local variance in multiples of noise variance for boosting.
     R_boost: float = 6.0  # Extra rejection multiplier when both thresholds are met.
 
     # Filter to use when warping the local image statistics
@@ -195,9 +194,8 @@ _COVARIANCE_SNR_KNOTS = {
 class CovarianceConfig:
     # Green statistic used as a floor on structure-tensor strength.
     green_strength_floor: Literal["off", "pair_difference", "stddev"] = "stddev"
-    noise_correction: bool = (
-        True  # Apply the Wiener shrinking on the dominant eigenvalue
-    )
+    # Apply Wiener shrinkage to the dominant eigenvalue and the green variance.
+    noise_correction: bool = True
     sigma_detail: SNRBasedFloat = SNR_BASED  # Smallest sigma
     k_denoise: SNRBasedFloat = SNR_BASED  # Multiplier to enlarge sigma
     k_stretch: SNRBasedFloat = SNR_BASED  # Stretches sigma_detail along edges
@@ -304,6 +302,11 @@ class Config:
             )
         if self.scale < 1:
             raise ValueError("scale must be >= 1")
+        threshold = self.robustness.green_variance_threshold
+        if not np.isfinite(threshold) or threshold < 0:
+            raise ValueError(
+                "robustness.green_variance_threshold must be finite and >= 0"
+            )
         if not np.isfinite(self.merging.frame_t) or self.merging.frame_t < 0:
             raise ValueError("merging.frame_t must be finite and >= 0")
         boost = self.merging.reference_fallback_boost

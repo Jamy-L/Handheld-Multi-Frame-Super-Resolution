@@ -13,74 +13,35 @@ def generate_noise_lut(alpha, beta, *, points=10, samples_per_point=4096, seed=0
     if not all(np.isfinite(v).all() and (v >= 0).all() for v in (alpha, beta)):
         raise ValueError("noise coefficients must be finite and nonnegative")
     grid = np.linspace(0.0, 1.0, points)
-    texture = np.zeros((3, points, 4), dtype=np.float32)
-    weights = np.array([1, 2, 1, 2, 4, 2, 1, 2, 1]) / 16
+    texture = np.zeros((1, points, 4), dtype=np.float32)
     # Every column uses the same Gaussian sequence.
     rng = np.random.Generator(np.random.MT19937(seed))
-    # Sample 9 quads, each has 4 noise realisiations
-    draws = rng.standard_normal((samples_per_point, 9, 4))
-    draws_bis = rng.standard_normal(draws.shape)
+    draws = rng.standard_normal((samples_per_point, 4))
     for i, u in enumerate(grid):
         mean = u * u
         sigma = np.sqrt(beta + alpha * mean)
         raw = mean + draws * sigma
-        raw_bis = mean + draws_bis * sigma
-        # Apply the 0 clip + sqrt for both draws
-        r, g1, b, g2 = np.moveaxis(np.sqrt(np.maximum(raw, 0)), -1, 0)
-        r_bis, g1_bis, b_bis, g2_bis = np.moveaxis(
-            np.sqrt(np.maximum(raw_bis, 0)), -1, 0
-        )
-        # Luma computation
-        y = (r + g1 + g2 + b) / 4
-        y_bis = (r_bis + g1_bis + g2_bis + b_bis) / 4
-        # Error estimated noisy luma (3x3 filtered) and real luma
-        y_error = np.mean((y @ weights - u) ** 2)
-        # Error same for c1, c2 (gt is 0)
-        c1 = ((-r + g1 + g2 - b) / 4) @ weights
-        c2 = (r / 2 - b / 4) @ weights
-        texture[0, i] = (
-            y_error,
-            np.mean(c1**2),
-            np.mean(c2**2),
-            np.sqrt(y_error + y.var(axis=1).mean()),
-        )
-        texture[1, i, 0] = np.sqrt(np.mean(((g1 - g2) ** 2) @ weights))
-        texture[1, i, 1] = np.mean((y - y_bis) ** 2)
-        # Use the center quad of each trial for the single-quad RGB errors.
-        mse_r, mse_g1, mse_b, mse_g2 = (
-            np.mean((channel[:, 4] - u) ** 2) for channel in (r, g1, b, g2)
-        )
-        texture[2, i, :3] = mse_r, 0.25 * (mse_g1 + mse_g2), mse_b
+        errors = np.sqrt(np.maximum(raw, 0)) - u
+        mse_r, mse_g1, mse_b, mse_g2 = np.mean(errors**2, axis=0)
+        texture[0, i, :3] = mse_r, 0.25 * (mse_g1 + mse_g2), mse_b
     return grid, texture
 
 
 def save_diagnostic_plot(path, grid, texture):
     from matplotlib.figure import Figure
 
-    figure = Figure(figsize=(8, 10), layout="constrained")
-    for row, (axis, labels) in enumerate(
-        zip(
-            figure.subplots(3),
-            (
-                (
-                    "Y MSE",
-                    "C1 MSE",
-                    "C2 MSE",
-                    "noise floor",
-                ),
-                ("RMS(G1 − G2)", "Mean squared difference between Y draws"),
-                ("R MSE", "0.5x(G1+G2)  MSE", "B MSE"),
-            ),
-        )
+    figure = Figure(figsize=(8, 4), layout="constrained")
+    axis = figure.subplots()
+    for channel, (label, color) in enumerate(
+        (("R MSE", "r"), ("Averaged green MSE", "g"), ("B MSE", "b"))
     ):
-        for channel, label in enumerate(labels):
-            color = ("r", "g", "b")[channel] if row == 2 else None
-            axis.plot(grid**2, texture[row, :, channel], ".-", color=color, label=label)
+        axis.plot(grid**2, texture[0, :, channel], ".-", color=color, label=label)
+    if np.any(texture > 0):
         axis.set_yscale("log")
-        axis.grid(True, which="major", alpha=0.4)
-        axis.grid(True, which="minor", alpha=0.15)
-        axis.set_xlabel("Linear RAW brightness (u²)")
-        axis.legend()
+    axis.grid(True, which="major", alpha=0.4)
+    axis.grid(True, which="minor", alpha=0.15)
+    axis.set_xlabel("Linear RAW brightness (u²)")
+    axis.legend()
     figure.savefig(path.with_suffix(".diagnostics.png"))
 
 
@@ -139,7 +100,7 @@ def main(argv=None) -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.output,
-        format_version=3,
+        format_version=4,
         texture=texture,
         brightness=grid,
         alpha=alpha,

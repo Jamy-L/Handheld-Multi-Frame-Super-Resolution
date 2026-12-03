@@ -87,12 +87,14 @@ class DebugWriter:
 
     def write_local_stats(self, guide: NDArray, *, reference: bool = False) -> None:
         prefix = "ref_" if reference else ""
-        # The shader stores (Y, Cg, Co, std) and sums the two green samples.
-        y, cg, co = guide[..., 0], guide[..., 1], guide[..., 2]
-        frame = np.stack((y - cg + co, y + cg, y - cg - co), axis=-1)
-        self.write_rgb(f"{prefix}rgb_guides", frame)
+        self.write_rgb(f"{prefix}rgb_guides", guide[..., :3])
         std = guide[..., 3]
-        self.write_scalar(f"{prefix}guide_std", std, value_range=self.scales.guide_std)
+        self.write_scalar(
+            f"{prefix}guide_std", np.abs(std), value_range=self.scales.guide_std
+        )
+        if reference:
+            # Match the rejection shader: only a strictly negative value selects green.
+            self.write_rgb("ref_guide_green_mask", std < 0)
 
     def write_scalar_channels(
         self,

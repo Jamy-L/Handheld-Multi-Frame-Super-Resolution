@@ -7,6 +7,9 @@ import slangpy as spy
 
 from .noise_profile import expand_noise_profile_to_rgbg
 
+RGB_NOISE_LUT_ROW = 2
+_LUT_ROWS_BY_VERSION = {2: 2, 3: 3, 4: 1}
+
 
 def create_zero_noise_lut(device):
     return _upload_noise_lut(device, np.zeros((3, 10, 4), dtype=np.float32))
@@ -15,9 +18,9 @@ def create_zero_noise_lut(device):
 def load_noise_lut(device, path: Path, expected_alpha=None, expected_beta=None):
     with np.load(path, allow_pickle=False) as archive:
         version = archive["format_version"].item()
-        if version not in (2, 3):
+        if version not in _LUT_ROWS_BY_VERSION:
             raise ValueError(
-                "expected a version 2 or 3 noise LUT; regenerate with monte_carlo"
+                "expected a version 2, 3, or 4 noise LUT; regenerate with monte_carlo"
             )
         grid = archive["brightness"]
         points = grid.size
@@ -33,7 +36,7 @@ def load_noise_lut(device, path: Path, expected_alpha=None, expected_beta=None):
         ):
             raise ValueError("noise LUT requires a uniform signal grid from 0 to 1")
         data = archive["texture"]
-        rows = 2 if version == 2 else 3
+        rows = _LUT_ROWS_BY_VERSION[version]
         if data.shape != (rows, points, 4) or data.dtype != np.float32:
             raise ValueError(
                 f"noise LUT texture must be float32 with shape ({rows}, {points}, 4)"
@@ -51,7 +54,10 @@ def load_noise_lut(device, path: Path, expected_alpha=None, expected_beta=None):
                 ):
                     raise ValueError(f"noise LUT {key} does not match the burst")
 
-    if rows == 2:
+    if version == 4:
+        # Keep the shader row indices while leaving obsolete statistics at zero.
+        data = np.pad(data, ((RGB_NOISE_LUT_ROW, 0), (0, 0), (0, 0)))
+    elif version == 2:
         # Legacy LUTs have no RGB MSE row. A zero floor preserves their behavior.
         data = np.pad(data, ((0, 1), (0, 0), (0, 0)))
     return _upload_noise_lut(device, data)

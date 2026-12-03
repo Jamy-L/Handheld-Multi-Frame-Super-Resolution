@@ -126,16 +126,22 @@ def main(
         label="mov_image",
     )
 
+    zero_noise_lut = create_zero_noise_lut(device)
+    noise_lut = zero_noise_lut
     if config.requires_noise_lut:
         assert config.noise_model.lut_path is not None
-        noise_lut, noise_offset_uv, noise_scale_uv = load_noise_lut(
+        noise_lut = load_noise_lut(
             device,
             config.noise_model.lut_path,
             config.noise_model.alpha,
             config.noise_model.beta,
         )
-    else:
-        noise_lut, noise_offset_uv, noise_scale_uv = create_zero_noise_lut(device)
+    robustness_noise_lut = (
+        noise_lut if config.robustness.noise_correction else zero_noise_lut
+    )
+    covariance_noise_lut = (
+        noise_lut if config.merging.covariance.noise_correction else zero_noise_lut
+    )
 
     if verbose:
         print("\nProcessing reference image ---------\n")
@@ -153,7 +159,7 @@ def main(
 
     #### Local stats estimation
     if config.robustness.enabled:
-        ref_local_stats = init_robustness(tx_ref_img, config)
+        ref_local_stats = init_robustness(tx_ref_img, *robustness_noise_lut, config)
         if debug_writer is not None:
             debug_writer.write_local_stats(ref_local_stats.to_numpy(), reference=True)
     else:
@@ -178,7 +184,7 @@ def main(
 
     #### Ref covariance estimation
     ref_precision_matrices = estimate_precision_matrices(
-        tx_ref_img, noise_lut, noise_offset_uv, noise_scale_uv, config
+        tx_ref_img, *covariance_noise_lut, config
     )
     if debug_writer is not None:
         debug_writer.write_precision_matrix(
@@ -236,9 +242,7 @@ def main(
                 tx_flow,
                 flow_texture_offset_uv,
                 flow_texture_scale_uv,
-                noise_lut,
-                noise_offset_uv,
-                noise_scale_uv,
+                *robustness_noise_lut,
                 tx_unblocker,
                 unblocker_sampler,
                 unblocker_uv_scale,
@@ -251,7 +255,7 @@ def main(
 
         #### Precision matrix estimation
         precision_matrices = estimate_precision_matrices(
-            tx_mov_img, noise_lut, noise_offset_uv, noise_scale_uv, config
+            tx_mov_img, *covariance_noise_lut, config
         )
 
         if debug_writer is not None:

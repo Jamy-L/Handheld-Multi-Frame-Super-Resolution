@@ -13,7 +13,6 @@ enum GreenStrengthFloor
     StdDev = 2
 };
 uniform GreenStrengthFloor green_strength_floor;
-uniform bool noise_correction;
 uniform float2 noise_offset_uv;
 uniform float2 noise_scale_uv;
 uniform float4 precision_parameters1;
@@ -28,7 +27,7 @@ float3 rotateStructTensor(float3 T)
     return float3(0.5 * trace + T.z, 0.5 * trace - T.z, 0.5 * (T.y - T.x));
 }
 
-void analyzeStructTensor(float3 tensor, float var_noise, float green_signal, out float2 e1, out float2 e2,
+void analyzeStructTensor(float3 tensor, float var_noise, out float2 e1, out float2 e2,
                          out float strength, out float coherence)
 {
     float txx = tensor.x;
@@ -57,13 +56,13 @@ void analyzeStructTensor(float3 tensor, float var_noise, float green_signal, out
     float s2 = sqrt(l2);
 
     coherence = (s1 - s2) / (s1 + s2 + 1e-6);
-    // Wiener shrinkeage for strength only
-    if (noise_correction && l1 > 0.0)
+    // Wiener shrinkage for strength only.
+    if (l1 > 0.0)
         l1 *= l1 / (l1 + var_noise);
-    strength = max(sqrt(l1), green_signal);
+    strength = sqrt(l1);
 }
 
-float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e2)
+float3 buildPrecisionMatrix(float strength, float coherence, float green_signal, float2 e1, float2 e2)
 {
     float inv_sigma_shrink = precision_parameters1.x;
     float inv_sigma_stretch = precision_parameters1.y;
@@ -73,6 +72,7 @@ float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e
     float gradient_clip = precision_parameters1.z;
     float gradient_transition = precision_parameters2.y;
 
+    strength = max(strength, green_signal);
     float t_blurr = clamp(1. - gradient_transition * (strength - gradient_clip), 0., 1.);
 
     float tshrink = min(coherence, 5. * strength);
@@ -199,7 +199,7 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
     }
     m0_green /= 18;
     m1_green /= 18;
-    float green_var = m1_green - m0_green * m0_green;
+    float green_var = max(0.0, m1_green - m0_green * m0_green);
 
     float4 structTensor;
     if (gradient_source != GradientSource::Gray)
@@ -208,21 +208,10 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
         structTensor = computeStructureTensor(luma);
     float strength, coherence;
     float2 e1, e2;
-    float tensor_noise_variance = 0.0;
-    if (noise_correction)
-    {
-        float2 noiseUV = (float2(meanLuma, 1.0) - noise_offset_uv) * noise_scale_uv;
-        float4 noiseParam = noise_lut.SampleLevel(noiseSampler, noiseUV, 0.0);
-        if (green_diff > 0.0)
-            green_diff *= green_diff / (green_diff + noiseParam.x);
-        float2 greenUV = (float2(m0_green, 2.0) - noise_offset_uv) * noise_scale_uv;
-        // The LUT models the average of two greens. Recover single-green variance.
-        float greenNoiseMSE = 2.0 * noise_lut.SampleLevel(noiseSampler, greenUV, 0.0).y;
-        // tensor.w is by construction the right factor
-        tensor_noise_variance = structTensor.w * greenNoiseMSE;
-        green_var = max(green_var, greenNoiseMSE);
-    }
-    float green_std = sqrt(max(0.0, green_var));
+    float2 noiseUV = (float2(meanLuma, 0.0) - noise_offset_uv) * noise_scale_uv;
+    // The LUT models two averaged greens. Recover single-green variance.
+    float green_noise_var = 2.0 * noise_lut.SampleLevel(noiseSampler, noiseUV, 0.0).y;
+    float tensor_noise_variance = structTensor.w * green_noise_var;
     float green_signal = 0.0;
     switch (green_strength_floor)
     {
@@ -232,10 +221,11 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
         green_signal = green_diff;
         break;
     case GreenStrengthFloor::StdDev:
-        green_signal = green_std;
+        if (green_var > 0.0)
+            green_signal = sqrt(green_var * (green_var / (green_var + green_noise_var)));
         break;
     }
-    analyzeStructTensor(structTensor.xyz, tensor_noise_variance, green_signal, e1, e2, strength, coherence);
-    float3 precisionMatrix = buildPrecisionMatrix(strength, coherence, e1, e2);
+    analyzeStructTensor(structTensor.xyz, tensor_noise_variance, e1, e2, strength, coherence);
+    float3 precisionMatrix = buildPrecisionMatrix(strength, coherence, green_signal, e1, e2);
     out[outTexel] = float4(precisionMatrix, 0.0);
 }
