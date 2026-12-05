@@ -13,7 +13,8 @@ void computeRejectionCoeff(uint3 tid: SV_DispatchThreadID, Texture2D<float4> sou
                            SamplerState flowSampler, uniform float2 flow_scale_uv, uniform float2 flow_offset_uv,
                            Texture2D<float4> noise_lut, SamplerState noiseSampler, RWTexture2D<float> out,
                            Texture2D<float> unblocker_texture, SamplerState unblocker_sampler,
-                           uniform float2 unblocker_uv_scale, uniform LocalStatsWarpFilter local_stats_warp_filter)
+                           uniform float2 unblocker_offset_uv, uniform float2 unblocker_scale_uv,
+                           uniform LocalStatsWarpFilter local_stats_warp_filter)
 {
     uint width, height;
     out.GetDimensions(width, height);
@@ -86,7 +87,7 @@ void computeRejectionCoeff(uint3 tid: SV_DispatchThreadID, Texture2D<float4> sou
                  : rejection_params.x * (color_distances.x + color_distances.y + color_distances.z) * (1. / 3.);
 
     // Boost rejection for large motion, in textured areas
-    if ((local_flow.z >= rejection_params.z) && (refStats.w >= rejection_params.w * noise_floor))
+    if (local_flow.z > rejection_params.z && refStats.w > rejection_params.w * noise_floor)
     {
         color_distance *= R_boost;
     }
@@ -94,7 +95,8 @@ void computeRejectionCoeff(uint3 tid: SV_DispatchThreadID, Texture2D<float4> sou
     float weight = exp2(min(-color_distance, 0.));
 
     float unblocker = 0.0;
-    if (local_flow.z > unblocker_motion_threshold)
-        unblocker = unblocker_texture.SampleLevel(unblocker_sampler, uv * unblocker_uv_scale, 0.0);
+    float2 uv_unblocker = (uv - unblocker_offset_uv) * unblocker_scale_uv;
+    if (local_flow.z >= unblocker_motion_threshold)
+        unblocker = unblocker_texture.SampleLevel(unblocker_sampler, uv_unblocker, 0.0);
     out[outTexel] = min(1.0 - unblocker, weight);
 }

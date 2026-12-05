@@ -27,6 +27,14 @@ class LocalStatsWarpFilter(StrEnum):
     BIQUADRATIC = "biquadratic"
 
 
+class ToneMapping(StrEnum):
+    NEUTRAL = "neutral"
+    HARD_CLIP = "hard_clip"
+    REINHARD = "reinhard"
+    EXPONENTIAL = "exponential"
+    NONE = "none"
+
+
 class GrayscaleMethod(Enum):
     """Methods for converting a raw image to grayscale."""
 
@@ -75,7 +83,7 @@ class BlockMatchingConfig:
     """Fine to coarse."""
 
     metrics: list[Literal["L1", "L2"]] = field(
-        default_factory=lambda: ["L1", "L2", "L2", "L2", "L2"]
+        default_factory=lambda: ["L1", "L1", "L1", "L1", "L1"]
     )
 
 
@@ -162,7 +170,7 @@ class RobustnessConfig:
     R_mult_green: float = 0.35  # Multiplier on normalized green distance.
     M_th: float = 1e-4  # Minimum local flow variation for boosted rejection.
     k_var: float = (
-        5.0  # Minimum local variance in multiples of noise variance for boosting.
+        25.0  # Minimum local variance in multiples of noise variance for boosting.
     )
     R_boost: float = 6.0  # Extra rejection multiplier when both thresholds are met.
 
@@ -178,18 +186,18 @@ class RobustnessConfig:
 @dataclass
 class UnblockerConfig:
     enabled: bool = True
-    t: float = 0.05
-    s: float = 5.33
+    t: float = 0.45
+    s: float = (128.0 / 9.0) ** 0.5
     motion_threshold: float = 1e-4
     fallback_value: float = 0.2
 
 
 # Each curve clamps independently at its first and last SNR.
 _COVARIANCE_SNR_KNOTS = {
-    "sigma_detail": ((8, 0.33), (16, 0.25)),
-    "k_denoise": ((6, 5.0), (12, 4.0), (30, 3.0)),
-    "D_th": ((1, 0.01), (4, 0.002), (14, 0.001), (30, 0.001)),
-    "D_tr": ((1, 0.035), (3, 0.025), (12, 0.015), (30, 0.009)),
+    "sigma_detail": ((7.2, 0.33), (14.4, 0.25)),
+    "k_denoise": ((5.4, 4.2), (11, 4.0), (27, 3.0)),
+    "D_th": ((0.9, 0.01), (1, 0.0012), (3.6, 0.0012), (12.6, 0.001), (27, 0.001)),
+    "D_tr": ((0.9, 0.028), (2.7, 0.025), (10.8, 0.015), (27, 0.009)),
     "k_stretch": ((16, 3.0),),
     "k_shrink": ((16, 1.5),),
 }

@@ -97,12 +97,13 @@ def compute_robustness(
     noise_scale_uv: tuple[float, float],
     unblocker_texture: spy.Texture,
     unblocker_sampler: spy.Sampler,
-    unblocker_uv_scale: tuple[float, float],
+    unblocker_offset_uv: tuple[float, float],
+    unblocker_scale_uv: tuple[float, float],
     config: Config,
     debug_writer: DebugWriter | None = None,
     *,
     accumulated_rejection: spy.Texture | None = None,
-) -> spy.Texture:
+) -> tuple[spy.Texture, tuple[float, float], tuple[float, float]]:
     """
     this is the implementation of Algorithm 6: ComputeRobustness
     Returns the robustnesses of the compared image J_n (n>1), based on the
@@ -125,14 +126,18 @@ def compute_robustness(
 
     Returns
     -------
-    r : device Array[imsize_y, imsize_x]
-        Locally minimized Robustness map, sampled at the center of
-        every bayer quad
+    r, offset_uv, scale_uv
+        Dilated robustness map at half the guide resolution and its UV transform.
     """
 
     # Computing guide image
     local_stats = compute_local_stats(
-        comp_img, noise_texture, noise_offset_uv, noise_scale_uv, config, is_reference=False
+        comp_img,
+        noise_texture,
+        noise_offset_uv,
+        noise_scale_uv,
+        config,
+        is_reference=False,
     )
 
     if debug_writer is not None:
@@ -149,39 +154,53 @@ def compute_robustness(
         noise_scale_uv,
         unblocker_texture,
         unblocker_sampler,
-        unblocker_uv_scale,
+        unblocker_offset_uv,
+        unblocker_scale_uv,
         config,
     )
 
     if debug_writer is not None:
         r = rejection_mask.to_numpy()
-        debug_writer.write_scalar("robustness", r, value_range=config.debug_scales.robustness)
+        debug_writer.write_scalar(
+            "robustness", r, value_range=config.debug_scales.robustness
+        )
 
-    rejection_mask = mask_dilation(
+    rejection_mask = _dilation_and_decimate(
         rejection_mask, config, accumulated_rejection=accumulated_rejection
     )
 
     if debug_writer is not None:
         r = rejection_mask.to_numpy()
-        debug_writer.write_scalar("robustness_dilated", r, value_range=config.debug_scales.robustness)
+        debug_writer.write_scalar(
+            "robustness_dilated", r, value_range=config.debug_scales.robustness
+        )
 
-    return rejection_mask
+    offset_uv = (-1.0 / (4 * rejection_mask.width), -1.0 / (4 * rejection_mask.height))
+    # Offset because dilation implcitely does a x2 downsampled by keeping top left texel among 4.
+    return rejection_mask, offset_uv, (1.0, 1.0)
 
 
-def mask_dilation(
+def dilated_mask_shape(height: int, width: int) -> tuple[int, int]:
+    return max(1, height // 2), max(1, width // 2)
+
+
+def _dilation_and_decimate(
     rejection_mask: spy.Texture,
     config: Config,
     *,
     accumulated_rejection: spy.Texture | None = None,
 ) -> spy.Texture:
     device = spy.current_device()
+    height, width = dilated_mask_shape(rejection_mask.height, rejection_mask.width)
     output = device.create_texture(
-        width=rejection_mask.width,
-        height=rejection_mask.height,
+        width=width,
+        height=height,
         format=rejection_mask.format,
         usage=spy.TextureUsage.shader_resource | spy.TextureUsage.unordered_access,
     )
-    shader = Path(__file__).resolve().parent / "shaders" / "rejection_mask_dilation.slang"
+    shader = (
+        Path(__file__).resolve().parent / "shaders" / "rejection_mask_dilation.slang"
+    )
     if accumulated_rejection is None:
         entry_point = "dilateRejectionMask"
         bindings = {}
@@ -255,7 +274,8 @@ def compute_rejection_coeff(
     noise_scale_uv: tuple[float, float],
     unblocker_texture: spy.Texture,
     unblocker_sampler: spy.Sampler,
-    unblocker_uv_scale: tuple[float, float],
+    unblocker_offset_uv: tuple[float, float],
+    unblocker_scale_uv: tuple[float, float],
     config: Config,
 ) -> spy.Texture:
 
@@ -284,6 +304,9 @@ def compute_rejection_coeff(
     kernel = device.create_compute_kernel(program)
     # Map the shader's row 0 lookup to the packed LUT's RGB MSE row.
     rgb_noise_offset_uv = (noise_offset_uv[0], noise_offset_uv[1] - RGB_NOISE_LUT_ROW)
+    # M_th is calibrated for a 2016tx wide guide. Scale it if the input is shaped differently
+    # TODO: M_th could be directly expressed in px instead.
+    motion_threshold_scale = 2016 / ref_local_stats.width
     kernel.dispatch(
         thread_count=[output.width, output.height, 1],
         vars={
@@ -292,11 +315,13 @@ def compute_rejection_coeff(
             "rejection_params": spy.float4(
                 config.robustness.R_mult_rgb,
                 config.robustness.R_mult_green,
-                config.robustness.M_th,
+                config.robustness.M_th * motion_threshold_scale,
                 config.robustness.k_var,
             ),
             "R_boost": config.robustness.R_boost,
-            "unblocker_motion_threshold": config.unblocker.motion_threshold,
+            "unblocker_motion_threshold": (
+                config.unblocker.motion_threshold * motion_threshold_scale
+            ),
         },
         local_stats_warp_filter=_LOCAL_STATS_WARP_FILTER_IDS[
             config.robustness.local_stats_warp_filter
@@ -312,7 +337,8 @@ def compute_rejection_coeff(
         flow_offset_uv=spy.float2(*flow_offset_uv),
         unblocker_texture=unblocker_texture,
         unblocker_sampler=unblocker_sampler,
-        unblocker_uv_scale=spy.float2(*unblocker_uv_scale),
+        unblocker_offset_uv=spy.float2(*unblocker_offset_uv),
+        unblocker_scale_uv=spy.float2(*unblocker_scale_uv),
         out=output,
     )
     return output

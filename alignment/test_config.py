@@ -8,11 +8,11 @@ from handheld_super_resolution.config import Config, GrayscaleMethod
 class CovarianceConfigTests(unittest.TestCase):
     def test_snr_curves(self):
         for snr, expected in (
-            (-1, (0.33, 5, 0.01, 0.02)),
-            (3, (0.33, 5, 0.01 - 0.008 * 2 / 3, 0.015)),
-            (12, (0.29, 4, 0.0012, 0.009)),
-            (21, (0.25, 3.5, 0.001, 0.0075)),
-            (40, (0.25, 3, 0.001, 0.006)),
+            (-1, (0.33, 4.2, 0.01, 0.028)),
+            (2.7, (0.33, 4.2, 0.0012, 0.025)),
+            (10.8, (0.29, 4.007142857, 0.00104, 0.015)),
+            (19, (0.25, 3.5, 0.001, 0.011962963)),
+            (40, (0.25, 3, 0.001, 0.009)),
         ):
             with self.subTest(snr=snr):
                 config = Config()
@@ -21,7 +21,7 @@ class CovarianceConfigTests(unittest.TestCase):
                 actual = (covariance.sigma_detail, covariance.k_denoise, covariance.D_th, covariance.D_tr)
                 for value, reference in zip(actual, expected):
                     self.assertAlmostEqual(value, reference)
-                self.assertEqual((covariance.k_stretch, covariance.k_shrink), (4, 2.2))
+                self.assertEqual((covariance.k_stretch, covariance.k_shrink), (3, 1.5))
 
     def test_explicit_covariance_overrides(self):
         covariance = Config().merging.covariance
@@ -29,7 +29,7 @@ class CovarianceConfigTests(unittest.TestCase):
         covariance.k_stretch = 7
         covariance.resolve_snr(12)
         self.assertEqual((covariance.sigma_detail, covariance.k_stretch), (0.42, 7))
-        self.assertEqual(covariance.k_denoise, 4)
+        self.assertEqual(covariance.k_denoise, 3.9375)
 
 
 class AlignmentConfigTests(unittest.TestCase):

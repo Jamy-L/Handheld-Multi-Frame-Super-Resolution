@@ -15,7 +15,7 @@ from .merge import merge
 from .noise_lut import create_noise_lut, create_zero_noise_lut
 from .noise_profile import expand_noise_profile_to_rgbg
 from .precision_matrices import estimate_precision_matrices
-from .robustness import compute_robustness, init_robustness
+from .robustness import compute_robustness, dilated_mask_shape, init_robustness
 from .unblocker import compute_unblocker_texture
 from .utils import (
     DEFAULT_NUMPY_FLOAT_TYPE,
@@ -71,7 +71,7 @@ def main(
     -------
     num : device Array[imshape_y*s, imshape_y*s, 3]
         generated RGB image WITHOUT any post-processing.
-    accumulated_rejection : Array[imshape_y//2, imshape_x//2]
+    accumulated_rejection : Array
         Sum of the comparison-frame rejection masks.
 
     """
@@ -100,9 +100,12 @@ def main(
             (level.image for level in ref_pyramid.levels),
         )
     ## Unblocker mask
-    tx_unblocker, unblocker_sampler, unblocker_uv_scale = compute_unblocker_texture(
-        ref_img, config, debug_writer
-    )
+    (
+        tx_unblocker,
+        unblocker_sampler,
+        unblocker_offset_uv,
+        unblocker_scale_uv,
+    ) = compute_unblocker_texture(ref_img, config, debug_writer)
     ### white_balance
     ref_img = apply_wb_to_raw(ref_img, white_balance)
 
@@ -184,7 +187,9 @@ def main(
     else:
         ref_local_stats = None
 
-    mask_shape = (ref_img.shape[0] // 2, ref_img.shape[1] // 2)
+    mask_shape = dilated_mask_shape(ref_img.shape[0] // 2, ref_img.shape[1] // 2)
+    r_offset_uv = (0.0, 0.0)
+    r_scale_uv = (1.0, 1.0)
     accumulated_rejection = device.create_texture(
         width=mask_shape[1],
         height=mask_shape[0],
@@ -252,7 +257,7 @@ def main(
         #### Robustness
         if config.robustness.enabled:
             assert ref_local_stats is not None
-            rejection_mask = compute_robustness(
+            rejection_mask, r_offset_uv, r_scale_uv = compute_robustness(
                 tx_mov_img,
                 ref_local_stats,
                 tx_flow,
@@ -261,7 +266,8 @@ def main(
                 *robustness_noise_lut,
                 tx_unblocker,
                 unblocker_sampler,
-                unblocker_uv_scale,
+                unblocker_offset_uv,
+                unblocker_scale_uv,
                 config,
                 debug_writer,
                 accumulated_rejection=accumulated_rejection,
@@ -287,6 +293,8 @@ def main(
             flow_texture_scale_uv,
             precision_matrices,
             rejection_mask,
+            r_offset_uv,
+            r_scale_uv,
             num,
             den,
             accumulated_rejection=accumulated_rejection,
@@ -308,6 +316,8 @@ def main(
         flow_texture_scale_uv,
         ref_precision_matrices,
         unit_rejection_mask,
+        r_offset_uv,
+        r_scale_uv,
         num,
         den,
         accumulated_rejection=accumulated_rejection,

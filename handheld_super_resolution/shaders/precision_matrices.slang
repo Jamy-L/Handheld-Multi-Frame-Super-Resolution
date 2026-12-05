@@ -72,15 +72,15 @@ float3 buildPrecisionMatrix(float strength, float coherence, float green_signal,
     float gradient_clip = precision_parameters1.z;
     float gradient_transition = precision_parameters2.y;
 
-    strength = max(strength, green_signal);
-    float t_blurr = clamp(1. - gradient_transition * (strength - gradient_clip), 0., 1.);
+    float blur_strength = max(strength, green_signal);
+    float t_blurr = saturate(1. - gradient_transition * (blur_strength - gradient_clip));
 
     float tshrink = min(coherence, 5. * strength);
     float s1 = lerp(inv_sigma_base, inv_sigma_shrink, tshrink);
     float s2 = lerp(inv_sigma_base, inv_sigma_stretch, coherence);
 
     float k1 = lerp(s1, inv_sigma_blurr, t_blurr);
-    float k2 = lerp(s2, inv_sigma_blurr, coherence);
+    float k2 = lerp(s2, inv_sigma_blurr, t_blurr);
 
     // Pack k1² * e1 * transpose(e1) + k2² * e2 * transpose(e2) as (xx, yy, xy).
     float3 outer1 = float3(e1.x * e1.x, e1.y * e1.y, e1.x * e1.y);

@@ -22,12 +22,9 @@ def downsample(image, scale):
 
 
 def gradients(image):
-    height, width = image.shape
-    p = np.pad(image.astype(np.float64), 2, mode="edge")
-    gx = (p[2:height + 2, :width] - 8 * p[2:height + 2, 1:width + 1]
-          + 8 * p[2:height + 2, 3:width + 3] - p[2:height + 2, 4:width + 4]) / 12
-    gy = (p[:height, 2:width + 2] - 8 * p[1:height + 1, 2:width + 2]
-          + 8 * p[3:height + 3, 2:width + 2] - p[4:height + 4, 2:width + 2]) / 12
+    p = np.pad(image.astype(np.float64), 1, mode="edge")
+    gx = 0.5 * (p[1:-1, 2:] - p[1:-1, :-2])
+    gy = 0.5 * (p[2:, 1:-1] - p[:-2, 1:-1])
     return gx, gy
 
 
