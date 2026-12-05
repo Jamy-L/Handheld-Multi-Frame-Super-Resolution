@@ -249,6 +249,12 @@ class PostprocessingConfig:
     do_srgb_encoding: bool = True
     orientate_image: bool = True
     sharpening: SharpeningConfig = field(default_factory=SharpeningConfig)
+    tone_mapping: Annotated[ToneMapping, tyro.conf.EnumChoicesFromValues] = (
+        ToneMapping.NEUTRAL
+    )
+    """Tone mapping operator applied to linear RGB before sharpening and sRGB encoding."""
+    highlight_recovery: bool = True
+    """Reduce highlight color shifts before color conversion and tone mapping."""
 
 
 @dataclass

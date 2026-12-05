@@ -16,7 +16,7 @@ dependencies = [
     "colour-demosaicing",
     "matplotlib",
     "tyro",
-    "imageio",
+    "tifffile>=2026.3.3",
     "slangpy>=0.43.1",
 ]
 

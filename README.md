@@ -70,69 +70,10 @@ handheld --impath your_burst --outpath output.png --scale 2
 
 Run `uv run handheld --help` or `handheld --help` to see all the options. The `--debug` flag will dump interesting intermediate results.
 
+Export to `.dng` is supported.
+
 When either robustness or covariance noise correction is enabled, the pipeline generates a noise LUT from the burst's noise profile.
 To obtain the bursts used in the publication, please download the latest release of the repo. It contains the code and two raw bursts of respectively 13 images from [[Bhat et al., ICCV21]](https://arxiv.org/abs/2108.08286) and 20 images from [[Lecouat et al., SIGGRAPH22]](https://arxiv.org/abs/2207.14671). Otherwise specify the path to any burst of raw *.dng* images.
-
-## DNG output
-
-Saving as DNG uses an uncompressed 16-bit TIFF intermediate, ExifTool for
-metadata, and Adobe's `dng_validate` to produce the final LinearRaw DNG.
-
-Install ExifTool and the build dependencies:
-
-```bash
-sudo apt update
-sudo apt install -y libimage-exiftool-perl build-essential gcc g++ make unzip libjpeg-dev
-exiftool -ver
-```
-
-Adobe does not distribute a Linux binary for `dng_validate`. The tested route
-uses the community Linux build from
-[`abworrall/go-dng`](https://github.com/abworrall/go-dng):
-
-```bash
-git clone https://github.com/abworrall/go-dng.git
-cd go-dng/sdk/
-```
-
-Now, try a first install
-
-```
-make CC=g++ CXX=g++
-```
-
-No need to run it until the end, we just need it to download a zip. You can now run
-
-```
-unzip dng_sdk_1_6.zip
-```
-
-The SDK validator normally attempts to generate JPEG previews, which fails for
-large output images. Disable its preview loop before compiling:
-
-```bash
-sed -i 's/previewIndex < 2/previewIndex < 0/' \
-  dng_sdk_1_6/dng_sdk/source/dng_validate.cpp
-make CC=g++ CXX=g++
-./bin/dng_validate
-```
-
-Say **no** when `make` asks whether to replace the already-extracted SDK files. Put
-`go-dng/sdk/bin` on `PATH`, or link it:
-
-```
-sudo ln -s "$(pwd)/bin/dng_validate" /usr/local/bin/dng_validate
-```
-
-You should now be able to execute `dng_validate` from anywhere. And you can now use
-
-```bash
-# uv
-uv run handheld --impath test_burst --outpath output.dng
-
-# pip
-handheld --impath test_burst --outpath output.dng
-```
 
 ### Calibrating noise correction for more robustness
 
@@ -141,21 +82,6 @@ handheld --impath test_burst --outpath output.dng
 The pipeline generates the noise lookup table in memory using the reference DNG's noise profile or the coefficients supplied with `--noise-model.alpha` and `--noise-model.beta`.
 By default, it uses 10 signal points, 4096 trials per point, and a random seed of 0. Override these with `--noise-model.points`, `--noise-model.samples-per-point`, and `--noise-model.seed`.
 When noise correction is enabled, `--debug` saves the curves to `debug/<run>/noise.diagnostics.png`.
-
-To generate and plot the curves from explicit coefficients in Python:
-
-```python
-from pathlib import Path
-
-from handheld_super_resolution.monte_carlo import generate_noise_lut, save_diagnostic_plot
-
-alpha = (1.8e-4,)
-beta = (3.2e-6,)
-grid, texture = generate_noise_lut(alpha, beta)
-save_diagnostic_plot(Path("noise"), grid, texture)
-```
-
-Pass one coefficient per tuple for all color planes, three in RGB order, or four in R, G1, B, G2 order.
 
 To disable both noise corrections, pass `--robustness.no-noise-correction --merging.covariance.no-noise-correction`.
 
