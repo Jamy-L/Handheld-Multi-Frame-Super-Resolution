@@ -1,42 +1,52 @@
 import cv2
 import numpy as np
 import slangpy as spy
+from scipy.ndimage import convolve1d
 
 from .config import Config
 from .debug_writer import DebugWriter
 from .utils import DEFAULT_NUMPY_FLOAT_TYPE
-from .utils_image import decimate_2x2
 
 TS = 8
 
 
-def _tile_stats(
-    image: np.ndarray, tile_size: int, rows: int, cols: int
-) -> tuple[np.ndarray, np.ndarray]:
-    cropped = image[: rows * tile_size, : cols * tile_size]
-    tiles = cropped.reshape(rows, tile_size, cols, tile_size)
-    return tiles.mean(axis=(1, 3)), tiles.std(axis=(1, 3))
+def _blur(image: np.ndarray) -> np.ndarray:
+    weights = (0.25, 0.5, 0.25)
+    return convolve1d(
+        convolve1d(image, weights, axis=0, mode="reflect"),
+        weights,
+        axis=1,
+        mode="reflect",
+    )
 
 
 def compute_unblocker_texture(
-    ref_raw: np.ndarray, config: Config, debug_writer: DebugWriter | None = None
-) -> tuple[spy.Texture, spy.Sampler, tuple[float, float]]:
-    """Upload the score grid and return its texture, sampler, and UV scale."""
+    ref_raw: np.ndarray,
+    config: Config,
+    debug_writer: DebugWriter | None = None,
+) -> tuple[spy.Texture, spy.Sampler, tuple[float, float], tuple[float, float]]:
     height, width = ref_raw.shape
-    rows, cols = height // TS, width // TS
-    if config.unblocker.enabled and rows and cols:
-        score = _compute_scores(ref_raw, config, debug_writer, rows, cols)
+    tile_size = 2 * TS
+    rows, cols = height // tile_size, width // tile_size
+    offset_uv = (0.0, 0.0)
+    if rows and cols:
+        scale_uv = (width / (cols * tile_size), height / (rows * tile_size))
     else:
-        score = np.zeros((max(1, rows), max(1, cols)), dtype=DEFAULT_NUMPY_FLOAT_TYPE)
+        scale_uv = (1.0, 1.0)
+
+    if config.unblocker.enabled and rows and cols:
+        score = np.ascontiguousarray(
+            _compute_scores(ref_raw, config, rows, cols), dtype=DEFAULT_NUMPY_FLOAT_TYPE
+        )
+    else:
+        shape = (rows, cols) if rows and cols else (1, 1)
+        score = np.zeros(shape, dtype=DEFAULT_NUMPY_FLOAT_TYPE)
 
     if debug_writer is not None:
-        upper = score[np.isfinite(score)].max(initial=0.0)
         debug_writer.write_scalar(
-            "unblocker", score, (0.0, float(upper) or 1.0), cv2.COLORMAP_MAGMA
+            "unblocker", score, config.debug_scales.unblocker, cv2.COLORMAP_MAGMA
         )
 
-    # Each texel is centered on an 8x8 tile. Clamp sampling over cropped edges.
-    uv_scale = (width / (TS * score.shape[1]), height / (TS * score.shape[0]))
     device = spy.current_device()
     sampler = device.create_sampler(
         min_filter=spy.TextureFilteringMode.linear,
@@ -55,70 +65,37 @@ def compute_unblocker_texture(
         sampler=sampler,
         label="unblocker",
     )
-    return texture, sampler, uv_scale
+    return texture, sampler, offset_uv, scale_uv
 
 
 def _compute_scores(
     ref_raw: np.ndarray,
     config: Config,
-    debug_writer: DebugWriter | None,
     rows: int,
     cols: int,
 ) -> np.ndarray:
-    ref_raw = np.asarray(ref_raw, dtype=DEFAULT_NUMPY_FLOAT_TYPE)
-    # Assume RGGB format
-    rggb = np.stack(
-        (ref_raw[::2, ::2], ref_raw[::2, 1::2], ref_raw[1::2, ::2], ref_raw[1::2, ::2])
-    )
-    # Compute Green frame
-    padded = np.pad(rggb, ((0, 0), (1, 1), (1, 1)), mode="edge")
-    green = rggb.copy()
-    green[0] = (
-        (  # Interpolate greens at red sites.
-            padded[1, 1:-1, :-2]  # left: G1 from left quad
-            + padded[2, :-2, 1:-1]  # Top G2 from top quad
-            + padded[1, 1:-1, 1:-1]  # right: G1 from current quad
-            + padded[2, 1:-1, 1:-1]  # bottom: G2 from current quad
-        )
-        / 4
-    )
-    green[3] = (
-        (  # Interpolate greens at blue sites.
-            padded[2, 1:-1, 1:-1]  # left: G2 from current quad
-            + padded[1, 1:-1, 1:-1]  # Top G1 from current quad
-            + padded[2, 1:-1, 2:]  # right: G2 from right quad
-            + padded[1, 2:, 1:-1]  # bottom: G1 from bottom quad
-        )
-        / 4
-    )
-    green_frame = np.empty_like(ref_raw)
-    green_frame[::2, ::2] = green[0]
-    green_frame[::2, 1::2] = green[1]
-    green_frame[1::2, ::2] = green[2]
-    green_frame[1::2, 1::2] = green[3]
-    if debug_writer is not None:
-        debug_writer.write_rgb("unblocker_hr_green", green_frame)
+    ref_raw = ref_raw[: 2 * rows * TS, : 2 * cols * TS]
+    green1 = ref_raw[::2, 1::2]
+    green2 = ref_raw[1::2, ::2]
+    tile_shape = (rows, TS, cols, TS)
 
-    lr = decimate_2x2(green_frame)
-    hr_mean, hr_std = _tile_stats(green_frame, TS, rows, cols)
-    _, coarse = _tile_stats(lr, TS // 2, rows, cols)
+    coarse_tiles = _blur((green1 + green2) * 0.5).reshape(tile_shape)
+    coarse_variance = coarse_tiles.var(axis=(1, 3), dtype=np.float64)
+
+    fine_tiles = np.stack((green1, green2)).reshape((2, *tile_shape))
+    fine_variance = fine_tiles.var(axis=(0, 2, 4), dtype=np.float64)
     alpha = config.noise_model.alpha
     beta = config.noise_model.beta
     if alpha is not None and beta is not None:
-        # EXIF plane order is R, G1, B, G2.
         green_alpha = (alpha[1] + alpha[3]) * 0.5
         green_beta = (beta[1] + beta[3]) * 0.5
-        noise_std = np.sqrt(green_beta + hr_mean * green_alpha)
-        hr_std = (hr_std - noise_std).clip(min=0)
+        signal = fine_tiles.mean(axis=(0, 2, 4), dtype=np.float64).clip(min=0)
+        fine_variance -= 4.0 * (green_beta + signal * green_alpha)
 
-    fine = hr_std
-    score = np.zeros_like(fine)
-    has_coarse_texture = coarse != 0
-    ratio = fine[has_coarse_texture] / coarse[has_coarse_texture]
     unblocker = config.unblocker
-    score[has_coarse_texture] = np.clip(
-        unblocker.fallback_value * ratio / unblocker.s - unblocker.t, 0, 1
-    )
-    score[~has_coarse_texture & (fine > 0)] = unblocker.fallback_value
-
-    return score
+    textured = coarse_variance > 0
+    score = np.zeros_like(fine_variance)
+    ratio = np.sqrt(fine_variance[textured].clip(min=0) / coarse_variance[textured])
+    score[textured] = unblocker.fallback_value * (ratio / unblocker.s - unblocker.t)
+    score[~textured & (fine_variance > 0)] = unblocker.fallback_value
+    return _blur(score.clip(0, 1))

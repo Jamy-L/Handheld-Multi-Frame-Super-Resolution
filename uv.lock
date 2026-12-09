@@ -397,7 +397,6 @@ source = { editable = "." }
 dependencies = [
     { name = "colour-demosaicing" },
     { name = "exifread" },
-    { name = "imageio" },
     { name = "matplotlib" },
     { name = "numpy" },
     { name = "opencv-python-headless" },
@@ -406,6 +405,8 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "slangpy" },
+    { name = "tifffile", version = "2026.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "tifffile", version = "2026.9.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "torch" },
     { name = "tyro" },
 ]
@@ -414,7 +415,6 @@ dependencies = [
 requires-dist = [
     { name = "colour-demosaicing" },
     { name = "exifread" },
-    { name = "imageio" },
     { name = "matplotlib" },
     { name = "numpy", specifier = "<2.5" },
     { name = "opencv-python-headless" },
@@ -422,6 +422,7 @@ requires-dist = [
     { name = "scikit-image" },
     { name = "scipy" },
     { name = "slangpy", specifier = ">=0.43.1" },
+    { name = "tifffile", specifier = ">=2026.3.3" },
     { name = "torch" },
     { name = "tyro" },
 ]

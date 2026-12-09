@@ -1,9 +1,8 @@
 """Command-line interface for the handheld super-resolution pipeline."""
 
-import glob
-import os
 import sys
 from dataclasses import dataclass, field
+from glob import glob
 from pathlib import Path
 from typing import Annotated
 
@@ -68,14 +67,13 @@ def main(args=None):
     from .super_resolution import process
 
     output, _ = process(options.impath, config)
-    output = np.clip(np.nan_to_num(output), 0, 1)
-
     if options.outpath.suffix == ".dng":
         from .utils_dng import save_as_dng
 
         if config.verbose >= 1:
             print(f"Saving output to {options.outpath}")
-        reference = glob.glob(os.path.join(options.impath, "*.dng"))[0]
+        reference = min(glob(str(options.impath / "*.dng")))
         save_as_dng(output, reference, options.outpath)
     else:
+        output = np.clip(np.nan_to_num(output), 0, 1)
         _save_image(options.outpath, img_as_ubyte(output))

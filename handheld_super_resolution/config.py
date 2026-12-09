@@ -3,12 +3,13 @@
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum, StrEnum
 from fractions import Fraction
-from pathlib import Path
 from pprint import pformat
 from typing import Annotated, Literal
 
 import numpy as np
 import tyro
+
+from .monte_carlo import DEFAULT_POINTS, DEFAULT_SAMPLES_PER_POINT, DEFAULT_SEED
 
 SNR_BASED = "SNR_based"
 SNRBasedFloat = float | Literal["SNR_based"]
@@ -24,6 +25,14 @@ class LocalStatsWarpFilter(StrEnum):
     BILINEAR = "bilinear"
     BEZIER = "bezier"  # Cubic Bézier smoothing filter.
     BIQUADRATIC = "biquadratic"
+
+
+class ToneMapping(StrEnum):
+    NEUTRAL = "neutral"
+    HARD_CLIP = "hard_clip"
+    REINHARD = "reinhard"
+    EXPONENTIAL = "exponential"
+    NONE = "none"
 
 
 class GrayscaleMethod(Enum):
@@ -62,9 +71,11 @@ def _format_config_fields(config, indent: int) -> list[str]:
 class NoiseModelConfig:
     """Sensor noise model in EXIF R, G1, B, G2 plane order."""
 
-    lut_path: Path | None = None
     alpha: tuple[float, float, float, float] | None = None
     beta: tuple[float, float, float, float] | None = None
+    points: int = DEFAULT_POINTS  # Uniform square-root signal knots.
+    samples_per_point: int = DEFAULT_SAMPLES_PER_POINT
+    seed: int = DEFAULT_SEED
 
 
 @dataclass
@@ -72,7 +83,7 @@ class BlockMatchingConfig:
     """Fine to coarse."""
 
     metrics: list[Literal["L1", "L2"]] = field(
-        default_factory=lambda: ["L1", "L2", "L2", "L2", "L2"]
+        default_factory=lambda: ["L1", "L1", "L1", "L1", "L1"]
     )
 
 
@@ -151,14 +162,15 @@ class AlignmentConfig:
 @dataclass
 class RobustnessConfig:
     enabled: bool = True
+    # Use calibrated noise for guide computation and the rejection mask.
     noise_correction: bool = True
-    # Scales green disagreement in the guide-color blend. 0 to disable.
-    k_green_diff_impact: float = 2.0
-    R_mult: float = 1.0  # Multiplier on normalized color distance.
-    R_threshold: float = 0.0  # Offset in the rejection weight's base-2 exponent.
+    # Use the center green when local green variance reaches this multiple of the noise variance.
+    green_variance_threshold: float = 3.0
+    R_mult_rgb: float = 0.07  # Multiplier on normalized RGB distance.
+    R_mult_green: float = 0.35  # Multiplier on normalized green distance.
     M_th: float = 1e-4  # Minimum local flow variation for boosted rejection.
-    k_std: float = (
-        5.0  # Minimum local standard deviation in multiples of noise std for boosting.
+    k_var: float = (
+        25.0  # Minimum local variance in multiples of noise variance for boosting.
     )
     R_boost: float = 6.0  # Extra rejection multiplier when both thresholds are met.
 
@@ -167,30 +179,35 @@ class RobustnessConfig:
         LocalStatsWarpFilter, tyro.conf.EnumChoicesFromValues
     ] = LocalStatsWarpFilter.BIQUADRATIC
 
+    # How to dilate the rejection mask over a 5x5 neighborhood.
+    rejection_mask_dilation: Literal["hard_min", "soft_dilation"] = "soft_dilation"
+
 
 @dataclass
 class UnblockerConfig:
     enabled: bool = True
-    t: float = 0.05
-    s: float = 5.33
+    t: float = 0.45
+    s: float = (128.0 / 9.0) ** 0.5
     motion_threshold: float = 1e-4
     fallback_value: float = 0.2
 
 
 # Each curve clamps independently at its first and last SNR.
 _COVARIANCE_SNR_KNOTS = {
-    "sigma_detail": ((8, 0.33), (16, 0.25)),
-    "k_denoise": ((6, 5.0), (12, 4.0), (30, 3.0)),
-    "D_th": ((1, 0.01), (4, 0.002), (14, 0.001), (30, 0.001)),
-    "D_tr": ((1, 0.02), (3, 0.015), (12, 0.009), (30, 0.006)),
-    "k_stretch": ((16, 4.0),),
-    "k_shrink": ((16, 2.2),),
+    "sigma_detail": ((7.2, 0.33), (14.4, 0.25)),
+    "k_denoise": ((5.4, 4.2), (11, 4.0), (27, 3.0)),
+    "D_th": ((0.9, 0.01), (1, 0.0012), (3.6, 0.0012), (12.6, 0.001), (27, 0.001)),
+    "D_tr": ((0.9, 0.028), (2.7, 0.025), (10.8, 0.015), (27, 0.009)),
+    "k_stretch": ((16, 3.0),),
+    "k_shrink": ((16, 1.5),),
 }
 
 
 @dataclass
 class CovarianceConfig:
-    enable_green_diff: bool = True  # Use Bayer green disagreement as a floor on steerable covariance strength.
+    # Green statistic used as a floor on structure-tensor strength.
+    green_strength_floor: Literal["off", "pair_difference", "stddev"] = "stddev"
+    # Apply Wiener shrinkage to the dominant eigenvalue and the green variance.
     noise_correction: bool = True
     sigma_detail: SNRBasedFloat = SNR_BASED  # Smallest sigma
     k_denoise: SNRBasedFloat = SNR_BASED  # Multiplier to enlarge sigma
@@ -198,6 +215,8 @@ class CovarianceConfig:
     k_shrink: SNRBasedFloat = SNR_BASED  # Shrinks sigma_detail across edges
     D_th: SNRBasedFloat = SNR_BASED
     D_tr: SNRBasedFloat = SNR_BASED
+    # Gray uses quad averages. green_partial uses green sites. green also interpolates at red/blue sites.
+    gradient_source: Literal["gray", "green_partial", "green"] = "green"
 
     def resolve_snr(self, snr: float) -> None:
         for name, knots in _COVARIANCE_SNR_KNOTS.items():
@@ -226,11 +245,31 @@ class SharpeningConfig:
 @dataclass
 class PostprocessingConfig:
     enabled: bool = True
-    do_white_balance: bool = True
     do_camera_to_linear_srgb: bool = True
     do_srgb_encoding: bool = True
     orientate_image: bool = True
     sharpening: SharpeningConfig = field(default_factory=SharpeningConfig)
+    tone_mapping: Annotated[ToneMapping, tyro.conf.EnumChoicesFromValues] = (
+        ToneMapping.NEUTRAL
+    )
+    """Tone mapping operator applied to linear RGB before sharpening and sRGB encoding."""
+    highlight_recovery: bool = True
+    """Reduce highlight color shifts before color conversion and tone mapping."""
+
+
+@dataclass
+class DebugScales:
+    """Display ranges for debug PNGs. Values outside the range saturate."""
+
+    guide_std: tuple[float, float] = (0.0, 0.25)
+    robustness: tuple[float, float] = (0.0, 1.0)
+    unblocker: tuple[float, float] = (0.0, 1.0)
+    precision_eigenvalue: tuple[float, float] = (0.0, 40.0)
+    denominator: tuple[float, float] | None = None  # Defaults to 0..5 per burst frame.
+    accumulated_rejection: tuple[float, float] | None = (
+        None  # 0..comparison frame count.
+    )
+    flow_max_radius: float = 8.0  # Displacement in alignment-image pixels.
 
 
 @dataclass
@@ -256,6 +295,8 @@ class Config:
 
     unblocker: UnblockerConfig = field(default_factory=UnblockerConfig)
 
+    debug_scales: DebugScales = field(default_factory=DebugScales)
+
     @property
     def requires_noise_lut(self) -> bool:
         return (
@@ -273,12 +314,13 @@ class Config:
             raise ValueError(
                 "Both noise_model.alpha and noise_model.beta must be provided together"
             )
-        if self.requires_noise_lut and noise.lut_path is None:
-            raise ValueError(
-                "enabled noise correction requires --noise-model.lut-path PATH"
-            )
         if self.scale < 1:
             raise ValueError("scale must be >= 1")
+        threshold = self.robustness.green_variance_threshold
+        if not np.isfinite(threshold) or threshold < 0:
+            raise ValueError(
+                "robustness.green_variance_threshold must be finite and >= 0"
+            )
         if not np.isfinite(self.merging.frame_t) or self.merging.frame_t < 0:
             raise ValueError("merging.frame_t must be finite and >= 0")
         boost = self.merging.reference_fallback_boost
@@ -321,6 +363,10 @@ class Config:
                     f"image of shape {(height, width)} cannot fit tiles of size {tile}"
                 )
 
-    def resolve_snr(self, snr: float) -> None:
+    def resolve_snr(self, snr: float, n_frames: int = 12) -> None:
+        """Resolve table values for a burst of n_frames, including the reference."""
+        if n_frames < 1:
+            raise ValueError("n_frames must include at least the reference frame")
         self.alignment.resolve_snr(snr)
-        self.merging.covariance.resolve_snr(snr)
+        # The covariance curves are calibrated for a 12-frame burst.
+        self.merging.covariance.resolve_snr(snr * np.sqrt(n_frames / 12))

@@ -6,16 +6,16 @@ Created on Tue Mar 21 16:44:36 2023
 
 import glob
 import os
-import subprocess
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import exifread
-import imageio
 import numpy as np
 import rawpy
+import tifffile
 
 from . import raw2rgb
 from .noise_profile import (
@@ -23,10 +23,6 @@ from .noise_profile import (
 )
 from .utils import DEFAULT_NUMPY_FLOAT_TYPE
 from .utils_image import cfa_to_rggb
-
-# External tools used only by save_as_dng.
-EXIFTOOL_PATH = "exiftool"
-DNG_VALIDATE_PATH = "dng_validate"
 
 # See "PhotometricInterpretation in" https://exiftool.org/TagNames/EXIF.html
 PHOTO_INTER = {
@@ -120,6 +116,17 @@ class DNGStack:
         return ref, comp
 
 
+def _read_white_balance(raw: rawpy.RawPy) -> np.ndarray:
+    white_balance = np.array(raw.camera_whitebalance)
+    assert len(white_balance) == 4, f"Unexpected camera_whitebalance: {white_balance!r}"
+    if white_balance[-1] == 0:
+        warnings.warn(
+            f"Camera white balance ends with 0: {white_balance!r}. Using the second green channel's value instead."
+        )
+        white_balance[-1] = white_balance[1]
+    return white_balance
+
+
 def load_dng_burst(burst_path: str | Path) -> DNGStack:
     """
     Loads a dng burst into numpy arrays, and their exif tags.
@@ -189,13 +196,7 @@ def load_dng_burst(burst_path: str | Path) -> DNGStack:
     ):  # This has nothing to do with the CFA, just the order of the color wb channels
         raise NotImplementedError(f"Unexpected color_desc: {raw.color_desc!r}")
     black_levels = np.asarray(raw.black_level_per_channel)  # R, G1, B, G2
-    white_balance = np.asarray(raw.camera_whitebalance)  # R G1, B, G2
-    assert len(white_balance) == 4, f"Unexpected camera_whitebalance: {white_balance!r}"
-    if white_balance[-1] == 0:
-        warnings.warn(
-            f"Camera white balance ends with 0: {white_balance!r}. Using the second green channel's value instead."
-        )
-        white_balance[-1] = white_balance[1]
+    white_balance = _read_white_balance(raw)
 
     assert raw.raw_pattern is not None, "Could not read CFA"
     CFA = raw.raw_pattern.copy()  # copying to ensure contiguity of the array
@@ -250,189 +251,79 @@ def load_dng_burst(burst_path: str | Path) -> DNGStack:
     )
 
 
-def save_as_dng(np_img, ref_dng_path, outpath):
-    """
-    Saves a RGB numpy image as dng.
-    The image is first saved as 16bits tiff, then the extension is swapped
-    to .dng. The metadata are then overwritten using a reference dng, and
-    the final dng is built using dng_validate.
+def save_as_dng(
+    np_img: np.ndarray, ref_dng_path: str | Path, outpath: str | Path
+) -> None:
+    """Write white-balanced merge output as a 16-bit LinearRaw DNG."""
+    if np_img.ndim != 3 or np_img.shape[-1] != 3:
+        raise ValueError(f"Expected HxWx3 camera RGB, got {np_img.shape}")
 
-    Requires :
-    - dng_validate (can be found in dng sdk):
-        https://helpx.adobe.com/camera-raw/digital-negative.html#dng_sdk_download
-
-    - exiftool
-        https://exiftool.org/
-
-
-    Based on :
-    https://github.com/gluijk/dng-from-tiff/blob/main/dngmaker.bat
-    https://github.com/antonwolf/dng_stacker/blob/master/dng_stacker.bat
-
-    Parameters
-    ----------
-    np_img : numpy array
-        RGB image
-    rawpy_ref : _rawpy.Rawpy
-        image containing some relevant tags
-    outpath : Path
-        output save path.
-
-    Returns
-    -------
-    None.
-
-    """
-    assert np_img.ndim == 3 and np_img.shape[-1] == 3, (
-        f"Got {np_img.shape}, expected HxWx3 RGB image."
+    with rawpy.imread(str(ref_dng_path)) as raw:
+        red, green1, blue, green2 = _read_white_balance(raw)
+    gains = np.array(
+        [red, (green1 + green2) * 0.5, blue], dtype=DEFAULT_NUMPY_FLOAT_TYPE
     )
+    if not np.all(np.isfinite(gains) & (gains > 0)):
+        raise ValueError(f"Invalid reference white balance gains: {gains}")
 
-    np_int_img = np.copy(np_img)  # copying to avoid inplace-overwritting
+    linear = np_img / gains
+    np.clip(linear, 0, 1, out=linear)
+    np.nan_to_num(linear, copy=False)
+    white_level = np.iinfo(np.uint16).max
+    linear *= white_level
+    pixels = np.rint(linear, out=linear).astype(np.uint16)
 
-    raw = rawpy.imread(ref_dng_path)
-    white_balance = raw.camera_whitebalance
-    white_balance = [
-        x / white_balance[1] for x in white_balance
-    ]  # Normalize to green channel
+    camera_tags = (
+        "Make",
+        "Model",
+        "Orientation",
+        "UniqueCameraModel",
+        "ColorMatrix1",
+        "ColorMatrix2",
+        "CameraCalibration1",
+        "CameraCalibration2",
+        "AnalogBalance",
+        "AsShotNeutral",
+        "AsShotWhiteXY",
+        "BaselineExposure",
+        "CalibrationIlluminant1",
+        "CalibrationIlluminant2",
+        "ForwardMatrix1",
+        "ForwardMatrix2",
+        "CameraCalibrationSignature",
+        "ProfileCalibrationSignature",
+    )
+    with tifffile.TiffFile(ref_dng_path) as reference:
+        tags = reference.pages[0].tags
+        extratags = [
+            (tag.code, tag.dtype, tag.count, tag.value, False)
+            for name in camera_tags
+            if (tag := tags.get(name)) is not None
+        ]
+        if "Orientation" not in tags:
+            extratags.append((274, "H", 1, 1, False))
 
-    # Quantize to 16 bits using full range
-    new_white_level = 2**16 - 1
-    new_black_level = 0
-
-    np_int_img = np_int_img * (new_white_level - new_black_level) + new_black_level
-    np_int_img = np.round(np_int_img)
-
-    np_int_img = np.clip(np_int_img, 0, new_white_level).astype(np.uint16)
-
-    #### Saving the image as 16 bits RGB tiff
-    save_as_tiff(np_int_img, outpath)
-
-    tmp_path = outpath.parent / "tmp.dng"
-
-    # Deleting tmp.dng if it is already existing
-    if os.path.exists(tmp_path):
-        os.remove(tmp_path)
-
-    #### Overwritting the tiff tags with dng tags, and replacing the .tif extension
-    # by .dng
-    cmd = [
-        EXIFTOOL_PATH,
-        "-n",
-        "-IFD0:SubfileType#=0",
-        # "-DNGBackwardVersion=1 2 0 0"
-        "-IFD0:PhotometricInterpretation#=34892",
-        "-BaselineExposure=0",
-        "-SamplesPerPixel#=3",
-        "-overwrite_original",
-        "-tagsfromfile",
-        ref_dng_path,
-        "-all:all>all:all",
-        "-DNGVersion",
-        "-DNGBackwardVersion",
-        "-ColorMatrix1",
-        "-ColorMatrix2",
-        "-IFD0:CalibrationIlluminant1<SubIFD:CalibrationIlluminant1",
-        "-IFD0:CalibrationIlluminant2<SubIFD:CalibrationIlluminant2",
-        "-IFD0:AsShotNeutral<AsShotNeutral",
-        "-IFD0:AnalogBalance<AnalogBalance",
-        # "-IFD0:BlackLevelRepeatDim<SubIFD:BlackLevelRepeatDim",
-        # "-IFD0:CFARepeatPatternDim<SubIFD:CFARepeatPatternDim",
-        # "-IFD0:CFAPattern2<SubIFD:CFAPattern2",
-        # "-IFD0:ActiveArea<SubIFD:ActiveArea",
-        # "-IFD0:DefaultScale<SubIFD:DefaultScale",
-        # "-IFD0:DefaultCropOrigin<SubIFD:DefaultCropOrigin",
-        # "-IFD0:DefaultCropSize<SubIFD:DefaultCropSize",
-        "-IFD0:OpcodeList1<SubIFD:OpcodeList1",
-        "-IFD0:OpcodeList2<SubIFD:OpcodeList2",
-        "-IFD0:OpcodeList3<SubIFD:OpcodeList3",
-        "-o",
-        tmp_path.as_posix(),
-        outpath.with_suffix(".tif").as_posix(),
-    ]
-
-    # Run the command safely
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"ExifTool command failed: {result.stderr}")
-    else:
-        print("ExifTool succeeded")
-        print(result.stdout)
-
-    # Adding further tags that cant be set during first run (because it was a .tiff and now it's a .dng)
-    exiftool_args = [
-        EXIFTOOL_PATH,
-        "-n",
-        "-overwrite_original",
-        "-tagsfromfile",
-        ref_dng_path,
-        f"-IFD0:AnalogBalance={white_balance[0]} {white_balance[1]} {white_balance[2]}",
-        f"-AnalogBalance={white_balance[0]} {white_balance[1]} {white_balance[2]}",
-        "-AsShotWhiteXY=",
-        "-BlackLevelDeltaH=",
-        "-BlackLevelDeltaV=",
-        "-XMP:ColorTemperature=",
-        "-IFD0:ColorMatrix1",
-        "-IFD0:ColorMatrix2",
-        "-IFD0:CameraCalibration1",
-        "-IFD0:CameraCalibration2",
-        "-IFD0:ProfileHueSatMap1",
-        "-IFD0:ProfileHueSatMap2",
-        "-IFD0:ProfileLookTable",
-        "-IFD0:AsShotNeutral<AsShotNeutral",
-        "-IFD0:AnalogBalance<AnalogBalance",
-        f"-IFD0:WhiteLevel={new_white_level} {new_white_level} {new_white_level}",
-        f"-IFD0:BlackLevel={new_black_level} {new_black_level} {new_black_level}",
-        f"-BlackLevel={new_black_level} {new_black_level} {new_black_level}",
-        f"-WhiteLevel={new_white_level} {new_white_level} {new_white_level}",
-        "-IFD0:BaselineExposure",
-        "-IFD0:CalibrationIlluminant1",
-        "-IFD0:CalibrationIlluminant2",
-        "-IFD0:ForwardMatrix1",
-        "-IFD0:ForwardMatrix2",
-        tmp_path.as_posix(),
-    ]
-
-    result = subprocess.run(exiftool_args, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"ExifTool failed:\n{result.stderr}")
-    else:
-        print(result.stdout)
-
-    # Running DNG_validate
-    cmd = [
-        DNG_VALIDATE_PATH,
-        "-16",
-        "-dng",
-        outpath.with_suffix(".dng").as_posix(),
-        tmp_path.as_posix(),
-    ]
-
-    # Use Popen to stream output in real-time
-    with subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    ) as proc:
-        for line in proc.stdout:
-            print(line, end="")  # print each line as it arrives
-        proc.wait()  # wait for completion
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"DNG_validate failed with return code {proc.returncode}"
-            )
-
-    os.remove(tmp_path)
-
-
-def save_as_tiff(int_im, outpath):
-    # 16 bits uncompressed by default
-    # Imageio is the only module I could find to save 16 bits RGB tiffs without compression (cv2 does LZW).
-    # It is vital to have uncompressed image, because validate_dng cannot work if the tiff is compressed.
-    try:
-        with imageio.imopen(
-            str(Path(outpath).with_suffix(".tif")), "w", bigtiff=False
-        ) as image_file:
-            image_file.write(int_im)
-    except ValueError as error:
-        raise RuntimeError(
-            "The merged image is too large for the classic TIFF intermediate "
-            "required by the current ExifTool/dng_validate route."
-        ) from error
+    extratags.extend(
+        [
+            (50706, "B", 4, (1, 4, 0, 0), False),
+            (50707, "B", 4, (1, 1, 0, 0), False),
+            (50713, "H", 2, (1, 1), False),
+            (50714, "I", 3, (0, 0, 0), False),
+            (50717, "I", 3, (white_level,) * 3, False),
+        ]
+    )
+    output = Path(outpath).with_suffix(".dng")
+    with TemporaryDirectory(dir=output.parent) as tmp:
+        staged = Path(tmp) / output.name
+        tifffile.imwrite(
+            staged,
+            pixels,
+            bigtiff=False,
+            photometric=tifffile.PHOTOMETRIC.LINEAR_RAW,
+            planarconfig="contig",
+            extrasamples=False,
+            subfiletype=0,
+            metadata=None,
+            extratags=extratags,
+        )
+        staged.replace(output)

@@ -12,10 +12,10 @@ from . import alignment, raw2rgb
 from .config import Config
 from .debug_writer import NAN_COLOR, DebugWriter
 from .merge import merge
-from .noise_lut import create_zero_noise_lut, load_noise_lut
+from .noise_lut import create_noise_lut, create_zero_noise_lut
 from .noise_profile import expand_noise_profile_to_rgbg
 from .precision_matrices import estimate_precision_matrices
-from .robustness import compute_robustness, init_robustness
+from .robustness import compute_robustness, dilated_mask_shape, init_robustness
 from .unblocker import compute_unblocker_texture
 from .utils import (
     DEFAULT_NUMPY_FLOAT_TYPE,
@@ -26,6 +26,7 @@ from .utils import (
 from .utils_dng import load_dng_burst
 from .utils_image import (
     apply_orientation,
+    apply_wb_to_raw,
     compute_grey_images,
     estimate_image_snr,
     rggb_to_cfa,
@@ -49,6 +50,7 @@ def main(
     config: Config,
     *,
     source_cfa: NDArray | None = None,
+    white_balance: NDArray,
     orientation: int = 1,
 ) -> tuple[NDArray, NDArray]:
     """
@@ -69,7 +71,7 @@ def main(
     -------
     num : device Array[imshape_y*s, imshape_y*s, 3]
         generated RGB image WITHOUT any post-processing.
-    accumulated_rejection : Array[imshape_y//2, imshape_x//2]
+    accumulated_rejection : Array
         Sum of the comparison-frame rejection masks.
 
     """
@@ -80,11 +82,32 @@ def main(
     im_time = 0.0
 
     debug_writer = (
-        DebugWriter(cfa=source_cfa, orientation=orientation) if config.debug else None
+        DebugWriter(cfa=source_cfa, orientation=orientation, scales=config.debug_scales)
+        if config.debug
+        else None
     )
     if debug_writer is not None:
         # The fixed reference pyramid shares frame 0 with the first comparison.
         debug_writer.next_frame()
+
+    #### alignment reference (NumPy gray input)
+    ref_grey = compute_grey_images(ref_img, config.alignment.grey_method)
+    options = alignment_options(config)
+    ref_pyramid = alignment.build_reference_pyramid(ref_grey, **options)
+    if debug_writer is not None:
+        debug_writer.write_grayscale_pyramid(
+            "alignment_reference_grey_pyramid",
+            (level.image for level in ref_pyramid.levels),
+        )
+    ## Unblocker mask
+    (
+        tx_unblocker,
+        unblocker_sampler,
+        unblocker_offset_uv,
+        unblocker_scale_uv,
+    ) = compute_unblocker_texture(ref_img, config, debug_writer)
+    ### white_balance
+    ref_img = apply_wb_to_raw(ref_img, white_balance)
 
     #### Moving to GPU
     device = spy.current_device()
@@ -126,40 +149,47 @@ def main(
         label="mov_image",
     )
 
+    zero_noise_lut = create_zero_noise_lut(device)
+    noise_lut = zero_noise_lut
     if config.requires_noise_lut:
-        assert config.noise_model.lut_path is not None
-        noise_lut, noise_offset_uv, noise_scale_uv = load_noise_lut(
+        if verbose:
+            print("Generating Monte Carlo noise LUT")
+        noise = config.noise_model
+        alpha, beta = expand_noise_profile_to_rgbg(noise.alpha, noise.beta)
+        # For balanced signal y = g*x, Var(y) = g*alpha*y + g²*beta.
+        alpha_wb = tuple(np.multiply(alpha, white_balance))
+        beta_wb = tuple(np.multiply(beta, np.square(white_balance, dtype=np.float64)))
+        noise_lut = create_noise_lut(
             device,
-            config.noise_model.lut_path,
-            config.noise_model.alpha,
-            config.noise_model.beta,
+            alpha_wb,
+            beta_wb,
+            points=noise.points,
+            samples_per_point=noise.samples_per_point,
+            seed=noise.seed,
+            diagnostic_path=debug_writer.run_dir / "noise" if debug_writer else None,
         )
-    else:
-        noise_lut, noise_offset_uv, noise_scale_uv = create_zero_noise_lut(device)
+    robustness_noise_lut = (
+        noise_lut if config.robustness.noise_correction else zero_noise_lut
+    )
+    covariance_noise_lut = (
+        noise_lut if config.merging.covariance.noise_correction else zero_noise_lut
+    )
 
     if verbose:
         print("\nProcessing reference image ---------\n")
         t1 = time.perf_counter()
 
-    #### alignment reference (NumPy gray input)
-    ref_grey = compute_grey_images(ref_img, config.alignment.grey_method)
-    options = alignment_options(config)
-    ref_pyramid = alignment.build_reference_pyramid(ref_grey, **options)
-    if debug_writer is not None:
-        debug_writer.write_grayscale_pyramid(
-            "alignment_reference_grey_pyramid",
-            (level.image for level in ref_pyramid.levels),
-        )
-
     #### Local stats estimation
     if config.robustness.enabled:
-        ref_local_stats = init_robustness(tx_ref_img, config)
+        ref_local_stats = init_robustness(tx_ref_img, *robustness_noise_lut, config)
         if debug_writer is not None:
             debug_writer.write_local_stats(ref_local_stats.to_numpy(), reference=True)
     else:
         ref_local_stats = None
 
-    mask_shape = (ref_img.shape[0] // 2, ref_img.shape[1] // 2)
+    mask_shape = dilated_mask_shape(ref_img.shape[0] // 2, ref_img.shape[1] // 2)
+    r_offset_uv = (0.0, 0.0)
+    r_scale_uv = (1.0, 1.0)
     accumulated_rejection = device.create_texture(
         width=mask_shape[1],
         height=mask_shape[0],
@@ -172,13 +202,9 @@ def main(
 
     num, den = init_out_textures(ref_img.shape, config.scale)
 
-    tx_unblocker, unblocker_sampler, unblocker_uv_scale = compute_unblocker_texture(
-        ref_img, config, debug_writer
-    )
-
     #### Ref covariance estimation
     ref_precision_matrices = estimate_precision_matrices(
-        tx_ref_img, noise_lut, noise_offset_uv, noise_scale_uv, config
+        tx_ref_img, *covariance_noise_lut, config
     )
     if debug_writer is not None:
         debug_writer.write_precision_matrix(
@@ -225,23 +251,23 @@ def main(
             debug_writer.write_flow("optical_flow", flow)
 
         prepare_flow(tx_flow, flow, moving_grey.shape)
-        tx_mov_img.copy_from_numpy(comp_imgs[im_id])
+        moving = apply_wb_to_raw(comp_imgs[im_id], white_balance)
+        tx_mov_img.copy_from_numpy(moving)
 
         #### Robustness
         if config.robustness.enabled:
             assert ref_local_stats is not None
-            rejection_mask = compute_robustness(
+            rejection_mask, r_offset_uv, r_scale_uv = compute_robustness(
                 tx_mov_img,
                 ref_local_stats,
                 tx_flow,
                 flow_texture_offset_uv,
                 flow_texture_scale_uv,
-                noise_lut,
-                noise_offset_uv,
-                noise_scale_uv,
+                *robustness_noise_lut,
                 tx_unblocker,
                 unblocker_sampler,
-                unblocker_uv_scale,
+                unblocker_offset_uv,
+                unblocker_scale_uv,
                 config,
                 debug_writer,
                 accumulated_rejection=accumulated_rejection,
@@ -251,7 +277,7 @@ def main(
 
         #### Precision matrix estimation
         precision_matrices = estimate_precision_matrices(
-            tx_mov_img, noise_lut, noise_offset_uv, noise_scale_uv, config
+            tx_mov_img, *covariance_noise_lut, config
         )
 
         if debug_writer is not None:
@@ -267,6 +293,8 @@ def main(
             flow_texture_scale_uv,
             precision_matrices,
             rejection_mask,
+            r_offset_uv,
+            r_scale_uv,
             num,
             den,
             accumulated_rejection=accumulated_rejection,
@@ -288,6 +316,8 @@ def main(
         flow_texture_scale_uv,
         ref_precision_matrices,
         unit_rejection_mask,
+        r_offset_uv,
+        r_scale_uv,
         num,
         den,
         accumulated_rejection=accumulated_rejection,
@@ -301,11 +331,17 @@ def main(
 
     accumulated = accumulated_rejection.to_numpy()
     if debug_writer is not None:
-        debug_writer.write_scalar_channels("den", den, ("r", "g", "b"))
+        debug_writer.write_scalar_channels(
+            "den",
+            den,
+            ("r", "g", "b"),
+            config.debug_scales.denominator or (0.0, 5.0 * (1 + len(comp_imgs))),
+        )
         debug_writer.write_scalar(
             "accumulated_rejection",
             accumulated,
-            value_range=(0.0, float(max(1, len(comp_imgs)))),
+            value_range=config.debug_scales.accumulated_rejection
+            or (0.0, float(max(1, len(comp_imgs)))),
         )
 
     if verbose:
@@ -402,7 +438,7 @@ def process(burst_path: Path | str, config: Config) -> tuple[NDArray, NDArray]:
     else:
         snr = config.force_snr
 
-    config.resolve_snr(snr)
+    config.resolve_snr(snr, n_frames=1 + len(raw_comp))
 
     config.validate_alignment_shape(ref_raw.shape)
 
@@ -426,6 +462,7 @@ def process(burst_path: Path | str, config: Config) -> tuple[NDArray, NDArray]:
             raw_comp.astype(DEFAULT_NUMPY_FLOAT_TYPE),
             config,
             source_cfa=dng_stack.cfa,
+            white_balance=dng_stack.white_balance,
             orientation=orientation,
         )
 

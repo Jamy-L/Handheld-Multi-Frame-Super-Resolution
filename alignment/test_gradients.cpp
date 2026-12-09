@@ -29,10 +29,8 @@ void check(int tile) {
     };
     for (int y = 0; y < height; ++y)
       for (int x = 0; x < width; ++x) {
-        float dx = (pixel(x - 2, y) - 8.0f * pixel(x - 1, y) +
-                    8.0f * pixel(x + 1, y) - pixel(x + 2, y)) / 12.0f;
-        float dy = (pixel(x, y - 2) - 8.0f * pixel(x, y - 1) +
-                    8.0f * pixel(x, y + 1) - pixel(x, y + 2)) / 12.0f;
+        float dx = 0.5f * (pixel(x + 1, y) - pixel(x - 1, y));
+        float dy = 0.5f * (pixel(x, y + 1) - pixel(x, y - 1));
         expected_gx(x, y) = dx;
         expected_gy(x, y) = dy;
         if (std::abs(gx(x, y) - dx) > 2e-6f || std::abs(gy(x, y) - dy) > 2e-6f)

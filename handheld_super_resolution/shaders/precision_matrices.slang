@@ -1,6 +1,18 @@
+enum GradientSource
+{
+    Gray = 0,
+    GreenPartial = 1,
+    Green = 2
+};
+uniform GradientSource gradient_source;
 uniform bool is_isotropic;
-uniform bool enable_green_diff;
-uniform bool noise_correction;
+enum GreenStrengthFloor
+{
+    Off = 0,
+    PairDifference = 1,
+    StdDev = 2
+};
+uniform GreenStrengthFloor green_strength_floor;
 uniform float2 noise_offset_uv;
 uniform float2 noise_scale_uv;
 uniform float4 precision_parameters1;
@@ -15,8 +27,8 @@ float3 rotateStructTensor(float3 T)
     return float3(0.5 * trace + T.z, 0.5 * trace - T.z, 0.5 * (T.y - T.x));
 }
 
-void analyzeStructTensor(float3 tensor, float var_noise, out float2 e1, out float2 e2, out float strength,
-                         out float coherence)
+void analyzeStructTensor(float3 tensor, float var_noise, out float2 e1, out float2 e2,
+                         out float strength, out float coherence)
 {
     float txx = tensor.x;
     float tyy = tensor.y;
@@ -44,15 +56,14 @@ void analyzeStructTensor(float3 tensor, float var_noise, out float2 e1, out floa
     float s2 = sqrt(l2);
 
     coherence = (s1 - s2) / (s1 + s2 + 1e-6);
-    // Wiener shrinkeage for strength only
-    if (noise_correction && l1 > 0.0)
+    // Wiener shrinkage for strength only.
+    if (l1 > 0.0)
         l1 *= l1 / (l1 + var_noise);
     strength = sqrt(l1);
 }
 
-float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e2, float green_diff)
+float3 buildPrecisionMatrix(float strength, float coherence, float green_signal, float2 e1, float2 e2)
 {
-    strength = max(strength, green_diff);
     float inv_sigma_shrink = precision_parameters1.x;
     float inv_sigma_stretch = precision_parameters1.y;
     float inv_sigma_base = precision_parameters1.w;
@@ -61,24 +72,87 @@ float3 buildPrecisionMatrix(float strength, float coherence, float2 e1, float2 e
     float gradient_clip = precision_parameters1.z;
     float gradient_transition = precision_parameters2.y;
 
-    float t_blurr = clamp(1. - gradient_transition * (strength - gradient_clip), 0., 1.);
+    float blur_strength = max(strength, green_signal);
+    float t_blurr = saturate(1. - gradient_transition * (blur_strength - gradient_clip));
 
     float tshrink = min(coherence, 5. * strength);
     float s1 = lerp(inv_sigma_base, inv_sigma_shrink, tshrink);
     float s2 = lerp(inv_sigma_base, inv_sigma_stretch, coherence);
 
     float k1 = lerp(s1, inv_sigma_blurr, t_blurr);
-    float k2 = lerp(s2, inv_sigma_blurr, coherence);
+    float k2 = lerp(s2, inv_sigma_blurr, t_blurr);
 
     // Pack k1² * e1 * transpose(e1) + k2² * e2 * transpose(e2) as (xx, yy, xy).
     float3 outer1 = float3(e1.x * e1.x, e1.y * e1.y, e1.x * e1.y);
     float3 outer2 = float3(e2.x * e2.x, e2.y * e2.y, e2.x * e2.y);
     return (k1 * k1) * outer1 + (k2 * k2) * outer2;
 }
+
+// Pack (Txx, Tyy, Txy, noise coefficient). Multiply w by single-green variance.
+float4 computeStructureTensor(float luma[3][3])
+{
+    float tnene = 0.;
+    float tsese = 0.;
+    float tnese = 0.;
+    for (int y = 0; y <= 1; ++y)
+    {
+        for (int x = 0; x <= 1; ++x)
+        {
+            float gne = luma[y][x + 1] - luma[y + 1][x];
+            float gse = luma[y + 1][x + 1] - luma[y][x];
+            tnene += gne * gne;
+            tsese += gse * gse;
+            tnese += gse * gne;
+        }
+    }
+    // 4 gradients spots
+    float3 tensor = rotateStructTensor(float3(tnene, tsese, tnese) / 4.0);
+    // quad luma has variance roughly
+    // Var[g]/4. Differencing two lumas gives the gray noise coefficient 2/4.
+    return float4(tensor, 0.5);
+}
+
+float3 diagonalTensor(float ne, float se)
+{
+    return float3(ne * ne, se * se, ne * se);
+}
+
+float4 computeStructureTensor(float green1[3][3], float green2[3][3])
+{
+    float3 tensor = 0.0;
+    for (int y = 0; y < 2; ++y)
+    {
+        for (int x = 0; x < 2; ++x)
+        {
+            float g00 = green1[y][x], g01 = green1[y][x + 1];
+            float g10 = green2[y][x], g11 = green2[y][x + 1];
+            float g20 = green1[y + 1][x], g21 = green1[y + 1][x + 1];
+            float g30 = green2[y + 1][x], g31 = green2[y + 1][x + 1];
+
+            if (gradient_source == GradientSource::Green)
+            {
+                tensor += diagonalTensor(0.5 * ((g00 - g10) + (g11 - g20)), 0.5 * ((g11 - g00) + (g20 - g10)));
+                tensor += diagonalTensor(0.5 * ((g21 - g31) + (g11 - g20)), 0.5 * ((g21 - g11) + (g31 - g20)));
+            }
+            tensor += diagonalTensor(0.5 * (g01 - g20), 0.5 * (g21 - g00));
+            tensor += diagonalTensor(0.5 * (g11 - g30), 0.5 * (g31 - g10));
+        }
+    }
+    // Greenfull normalisation: 4 times 4 gradients = 16 gradient spots.
+    // Green normalisation: 4 times 2 gradient = 8 gradient spots
+    // A green-site
+    // derivative uses two samples with weights +/-1/2, giving Var[g]/2.
+    // Green adds eight red/blue sites. Their four weights of magnitude
+    // 1/2 give Var[g], so the mean coefficient is (8 * 0.5 + 8 * 1) / 16 = 12/16 = 0.75.
+    if (gradient_source == GradientSource::Green)
+        return float4(rotateStructTensor(tensor / 16.0), 0.75);
+    return float4(rotateStructTensor(tensor / 8.0), 0.5);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, Texture2D<float4> noise_lut,
-                       SamplerState noiseSampler, RWTexture2D<float4> out)
+                              SamplerState noiseSampler, RWTexture2D<float4> out)
 {
     uint width, height;
     out.GetDimensions(width, height);
@@ -95,8 +169,11 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
     }
 
     float luma[3][3];
+    float green1[3][3], green2[3][3];
     float meanLuma = 0.0;
     float green_diff = 0.0;
+    float m0_green = 0.0;
+    float m1_green = 0.0;
 
     for (int y = -1; y <= 1; ++y)
     {
@@ -110,41 +187,45 @@ void computePrecisionMatrices(uint3 tid: SV_DispatchThreadID, Texture2D<float> s
 
             float4 rggb = float4(r, g1, g2, b);
             rggb = sqrt(max(0., rggb));
+            green1[y + 1][x + 1] = rggb.y;
+            green2[y + 1][x + 1] = rggb.z;
             luma[y + 1][x + 1] = 0.25 * (rggb.x + rggb.y + rggb.z + rggb.w);
             float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) / 16.0;
             meanLuma += weight * luma[y + 1][x + 1];
             green_diff += abs(rggb.y - rggb.z) * weight;
+            m0_green += rggb.y + rggb.z;
+            m1_green += rggb.y * rggb.y + rggb.z * rggb.z;
         }
     }
+    m0_green /= 18;
+    m1_green /= 18;
+    float green_var = max(0.0, m1_green - m0_green * m0_green);
 
-    float tnene = 0.;
-    float tsese = 0.;
-    float tnese = 0.;
-    for (int y = 0; y <= 1; ++y)
-    {
-        for (int x = 0; x <= 1; ++x)
-        {
-            float gne = luma[y][x + 1] - luma[y + 1][x];
-            float gse = luma[y + 1][x + 1] - luma[y][x];
-            tnene += gne * gne;
-            tsese += gse * gse;
-            tnese += gse * gne;
-        }
-    }
-    float3 structTensor = float3(tnene, tsese, tnese) / 8.; // 4 grads, each scaled by sqrt(2) sample dist, squared
-    structTensor = rotateStructTensor(structTensor);        // xx, yy, xy
+    float4 structTensor;
+    if (gradient_source != GradientSource::Gray)
+        structTensor = computeStructureTensor(green1, green2);
+    else
+        structTensor = computeStructureTensor(luma);
     float strength, coherence;
     float2 e1, e2;
-    float var_noise_luma = 0.0;
-    if (noise_correction)
+    float2 noiseUV = (float2(meanLuma, 0.0) - noise_offset_uv) * noise_scale_uv;
+    // The LUT models two averaged greens. Recover single-green variance.
+    float green_noise_var = 2.0 * noise_lut.SampleLevel(noiseSampler, noiseUV, 0.0).y;
+    float tensor_noise_variance = structTensor.w * green_noise_var;
+    float green_signal = 0.0;
+    switch (green_strength_floor)
     {
-        float2 noiseUV = (float2(meanLuma, 1.0) - noise_offset_uv) * noise_scale_uv;
-        float4 noiseParam = noise_lut.SampleLevel(noiseSampler, noiseUV, 0.0);
-        var_noise_luma = noiseParam.x;
-        if (green_diff > 0.0)
-            green_diff *= green_diff / (green_diff + noiseParam.y);
+    case GreenStrengthFloor::Off:
+        break;
+    case GreenStrengthFloor::PairDifference:
+        green_signal = green_diff;
+        break;
+    case GreenStrengthFloor::StdDev:
+        if (green_var > 0.0)
+            green_signal = sqrt(green_var * (green_var / (green_var + green_noise_var)));
+        break;
     }
-    analyzeStructTensor(structTensor, var_noise_luma, e1, e2, strength, coherence);
-    float3 precisionMatrix = buildPrecisionMatrix(strength, coherence, e1, e2, enable_green_diff ? green_diff : 0.0);
+    analyzeStructTensor(structTensor.xyz, tensor_noise_variance, e1, e2, strength, coherence);
+    float3 precisionMatrix = buildPrecisionMatrix(strength, coherence, green_signal, e1, e2);
     out[outTexel] = float4(precisionMatrix, 0.0);
 }

@@ -8,7 +8,7 @@ import exifread
 import numpy as np
 from skimage import filters, img_as_float32
 
-from .config import Config
+from .config import Config, ToneMapping
 from .utils_image import apply_orientation
 
 if TYPE_CHECKING:
@@ -23,6 +23,7 @@ SRGB_TO_XYZ = np.array(
     ],
     dtype=np.float64,
 )
+LINEAR_SRGB_LUMA = SRGB_TO_XYZ[1].astype(np.float32)
 
 # EXIF/DNG CalibrationIlluminant values that have a well-defined CCT.  LibRaw
 # uses the daylight-side DNG matrix for its simple camera-to-sRGB transform.
@@ -175,6 +176,60 @@ def linear_to_srgb(image: np.ndarray) -> np.ndarray:
     )
 
 
+def _recover_highlights(rgb: np.ndarray) -> np.ndarray:
+    low = rgb.min(axis=-1)
+    high = rgb.max(axis=-1)
+    affected = (low < 0.0) | (high > 1.0)
+    if not affected.any():
+        return rgb
+
+    pixels = rgb[affected]
+    clipped = pixels.clip(0.0, 1.0)
+    channel_range = high[affected] - low[affected] + 1e-5
+    clipped_range = clipped.max(axis=-1) - clipped.min(axis=-1) + 1e-5
+    color_weight = clipped_range / channel_range
+    warm_bias = (clipped[:, :2].mean(axis=-1) - clipped[:, 2]) / clipped_range
+    warm_weight = 0.8333 * color_weight * warm_bias.clip(0.0, 1.0)
+
+    rg_mean = pixels[:, :2].mean(axis=-1)
+    warm_color = np.stack((rg_mean, rg_mean, pixels[:, 2]), axis=-1)
+    gray = pixels.mean(axis=-1, keepdims=True)
+    target = gray + warm_weight[:, None] * (warm_color - gray)
+
+    recovered = rgb.copy()
+    recovered[affected] = pixels + (1.0 - color_weight[:, None]) * (target - pixels)
+    return recovered
+
+
+def _tone_map(rgb: np.ndarray, operator: ToneMapping) -> np.ndarray:
+    if operator == ToneMapping.NONE:
+        return rgb
+    if operator == ToneMapping.HARD_CLIP:
+        return np.clip(rgb, 0.0, 1.0)
+
+    rgb = np.maximum(rgb, 0.0)
+    if operator == ToneMapping.REINHARD:
+        luminance = rgb @ LINEAR_SRGB_LUMA
+        return np.minimum(rgb / (1.0 + luminance[..., None]), 1.0)
+    if operator == ToneMapping.EXPONENTIAL:
+        return -np.expm1(-rgb)
+
+    # Khronos PBR Neutral, using the toe, shoulder and desaturation equations.
+    # https://github.com/KhronosGroup/ToneMapping/tree/main/PBR_Neutral
+    darkest = np.minimum(rgb.min(axis=-1, keepdims=True), 0.08)
+    rgb -= darkest * (1.0 - 6.25 * darkest)
+    peak = rgb.max(axis=-1)
+    knee = 0.76
+    highlights = peak >= knee
+    peak = peak[highlights, None]
+    headroom = 1.0 - knee
+    mapped_peak = 1.0 - headroom**2 / (peak - knee + headroom)
+    color = rgb[highlights] * (mapped_peak / peak)
+    saturation = 1.0 / (1.0 + 0.15 * (peak - mapped_peak))
+    rgb[highlights] = mapped_peak + saturation * (color - mapped_peak)
+    return rgb
+
+
 def raw_to_rgb(raw, xyz2cam=None):
     return img_as_float32(raw.postprocess(use_camera_wb=True))
 
@@ -182,12 +237,11 @@ def raw_to_rgb(raw, xyz2cam=None):
 def postprocess(cam_rgb: np.ndarray, dng_stack: DNGStack, config: Config):
     """Render normalized, demosaiced camera RGB to display-ready sRGB.
 
-    ``cam_rgb`` must already be black-subtracted and white-level-normalized;
-    those sensor-domain operations intentionally remain in
-    :meth:`DNGStack.get_raw_arrays`. The processing order here is:
+    ``cam_rgb`` must already be black-subtracted, white-level-normalized, and
+    white-balanced. The processing order here is:
 
-    camera RGB -> white balance -> linear sRGB matrix -> optional sharpening
-    -> optional sRGB transfer function.
+    camera RGB -> optional highlight recovery -> optional linear sRGB matrix
+    -> tone mapping -> optional sharpening -> optional sRGB transfer function.
     """
 
     rgb = np.asarray(cam_rgb, dtype=np.float32)
@@ -200,26 +254,13 @@ def postprocess(cam_rgb: np.ndarray, dng_stack: DNGStack, config: Config):
 
     postprocessing = config.postprocessing
 
-    if postprocessing.do_white_balance:
-        # RawPy exposes R/G1/B/G2. The SR output has one green channel, so use
-        # G1 as the neutral reference and ignore the duplicate green gain.
-        white_balance = np.asarray(dng_stack.white_balance[:3], dtype=np.float32)
-        if white_balance.shape != (3,) or not np.isfinite(white_balance).all():
-            raise ValueError(f"Invalid camera white balance: {white_balance!r}")
-        if white_balance[1] <= 0:
-            raise ValueError(
-                f"Green white-balance gain must be positive: {white_balance!r}"
-            )
-        white_balance = white_balance / white_balance[1]
-        rgb = rgb * white_balance.reshape(1, 1, 3)
+    if postprocessing.highlight_recovery:
+        rgb = _recover_highlights(rgb)
 
     if postprocessing.do_camera_to_linear_srgb:
         rgb = apply_ccm(rgb, dng_stack.camera_to_srgb)
 
-    # Matrix conversion can produce valid negative/out-of-gamut values. This
-    # simple display renderer clips them, just like the controlled RawPy
-    # reference used in the tests.
-    rgb = np.clip(rgb, 0.0, 1.0)
+    rgb = _tone_map(rgb, ToneMapping(postprocessing.tone_mapping))
 
     sharpening = postprocessing.sharpening
     if sharpening is not None and sharpening.enabled:

@@ -1,19 +1,13 @@
 #include "local_stats_warp_filter.slang"
 
-uniform float k_green_diff_impact;
-
-float3 RGBToYCoCg(float3 rgb)
-{
-    // Green contains the sum of the two Bayer green samples.
-    float y = 0.25 * (rgb.r + rgb.g + rgb.b);
-    float cg = 0.25 * (rgb.g - rgb.r - rgb.b);
-    float co = 0.5 * (rgb.r - rgb.b);
-    return float3(y, cg, co);
-}
+uniform float2 noise_offset_uv;
+uniform float2 noise_scale_uv;
+uniform float green_variance_threshold;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void computeGuide(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, RWTexture2D<float4> out)
+void computeGuide(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, Texture2D<float4> noise_lut,
+                  SamplerState noiseSampler, RWTexture2D<float4> out, uniform bool is_reference)
 {
     uint width, height;
     out.GetDimensions(width, height);
@@ -23,9 +17,11 @@ void computeGuide(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, RW
     int2 maxTexel = int2(width - 1, height - 1);
     int2 outTexel = int2(tid.xy);
     float3 avg_rgb = 0.;
-    float3 m0 = float3(0.);
-    float3 m1 = float3(0.);
-    float green_differences = 0.0;
+    float3 m0_rgb = float3(0.);
+    float3 m1_rgb = float3(0.);
+    float m0_green = 0.0;
+    float m1_green = 0.0;
+    float center_green = 0.0;
 
     for (int y = -1; y <= 1; ++y)
     {
@@ -39,44 +35,94 @@ void computeGuide(uint3 tid: SV_DispatchThreadID, Texture2D<float> sourceRaw, RW
 
             float4 rggb = float4(r, g1, g2, b);
             rggb = sqrt(max(0., rggb));
-            float3 rgb = float3(rggb.x, rggb.y + rggb.z, rggb.w);
-            m0 += rgb;
-            m1 += rgb * rgb;
+            float3 rgb = float3(rggb.x, 0.5 * (rggb.y + rggb.z), rggb.w);
+            m0_rgb += rgb;
+            m1_rgb += rgb * rgb;
+            m0_green += rggb.y + rggb.z;
+            m1_green += rggb.y * rggb.y + rggb.z * rggb.z;
             float wx = x == 0. ? .5 : .25;
             float wy = y == 0. ? .5 : .25;
             float w = wx * wy;
             avg_rgb += rgb * w;
-            green_differences += abs(rggb.y-rggb.z) * w;
+            if (x == 0 && y == 0)
+            {
+                center_green = rgb.y;
+            }
         }
     }
-    m0 /= 9.;
-    m1 /= 9.;
-    float3 var3 = m1 - m0 * m0;
-    float var = var3.x + var3.y + var3.z;
-    float std = sqrt(var) / 3.;
+    m0_rgb /= 9.;
+    m1_rgb /= 9.;
+    float3 rgb_var = m1_rgb - m0_rgb * m0_rgb;
 
-    std = max(std, green_differences);
-    avg_rgb = RGBToYCoCg(avg_rgb);
+    m0_green /= 18;
+    m1_green /= 18;
+    float green_var = max(0.0, m1_green - m0_green * m0_green);
 
-    // Blend the YCoCg with a green only variant, depending on how strong the green gradients are.
-    float3 greens = float3(0.5 * avg_rgb.y, 0., 0.);
-    float green_diff_impact = min(1.0, k_green_diff_impact * green_differences);
-    float3 reference_color = lerp(avg_rgb, greens, green_diff_impact);
+    float avg_luma = 0.25 * (avg_rgb.r + avg_rgb.b) + 0.5 * avg_rgb.g;
+    float2 noiseUV = (float2(avg_luma, 0.) - noise_offset_uv) * noise_scale_uv;
+    // The LUT models two averaged greens. Recover single-green variance.
+    float green_var_noise = 2.0 * noise_lut.SampleLevel(noiseSampler, noiseUV, 0.0).y;
+    float3 reference_color;
+    float guide_var;
+    bool use_green = green_var >= green_variance_threshold * green_var_noise;
+    if (use_green)
+    {
+        reference_color = float3(avg_rgb.x, center_green, avg_rgb.z);
+        guide_var = max(rgb_var.y, green_var);
+    }
+    else
+    {
+        reference_color = avg_rgb;
+        guide_var = (rgb_var.x + rgb_var.y + rgb_var.z) / 3.;
+    }
 
-    out[outTexel] = float4(reference_color, std);
+    guide_var = max(0.0, guide_var);
+    // Do not save the sign flag for non-ref. It simplfies the warp. Only the ref flag is used
+    if (is_reference && use_green)
+        guide_var = -guide_var;
+    out[outTexel] = float4(reference_color, guide_var);
 }
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void blurLocalStats(uint3 tid: SV_DispatchThreadID, Texture2D<float4> stats, RWTexture2D<float4> out,
-                    SamplerState linearSampler, uniform LocalStatsWarpFilter local_stats_warp_filter)
+                    uniform LocalStatsWarpFilter local_stats_warp_filter)
 {
     uint width, height;
     out.GetDimensions(width, height);
     if (tid.x >= width || tid.y >= height)
         return;
 
-    float2 texelSize = 1.0 / float2(width, height);
-    float2 uv = (float2(tid.xy) + 0.5) * texelSize;
-    out[tid.xy] = warpLocalStats(uv, texelSize, stats, linearSampler, local_stats_warp_filter);
+    int2 texel = int2(tid.xy);
+    float4 center = stats.Load(int3(texel, 0));
+    if (local_stats_warp_filter == LocalStatsWarpFilter.Bilinear)
+    {
+        out[texel] = center;
+        return;
+    }
+
+    // At zero flow, both filters reduce to separable, symmetric three-tap kernels.
+    float side_weight = local_stats_warp_filter == LocalStatsWarpFilter.Bezier ? 1.0 / 6.0 : 1.0 / 8.0;
+    float center_weight = 1.0 - 2.0 * side_weight;
+    int2 max_texel = int2(width - 1, height - 1);
+    float4 filtered = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        float wy = y == 0 ? center_weight : side_weight;
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            float wx = x == 0 ? center_weight : side_weight;
+            int2 neighbor = clamp(texel + int2(x, y), int2(0, 0), max_texel);
+            float4 tap = (x == 0 && y == 0) ? center : stats.Load(int3(neighbor, 0));
+            tap.w = abs(tap.w); // Interpolate the var, discard the flag carried by the sign.
+            filtered += tap * (wx * wy);
+        }
+    }
+
+    // Read the center texel's sign bit so negative zero keeps the flag.
+    bool use_green = asint(center.w) < 0;
+    filtered.w = use_green ? -filtered.w : filtered.w;
+    out[texel] = filtered;
 }

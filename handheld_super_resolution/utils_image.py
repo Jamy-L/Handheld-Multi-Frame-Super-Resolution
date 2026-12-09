@@ -55,6 +55,18 @@ def apply_orientation(img, ori):
     return img
 
 
+def apply_wb_to_raw(raw: NDArray, wb: NDArray):
+    "Wb expected as RGBG, raw as RGGB"
+    assert raw.ndim == 2, f"Got {raw.shape}"
+    assert wb.shape == (4,), f"Got {wb.shape}"
+    out = raw.copy()
+    out[::2, ::2] *= wb[0]
+    out[::2, 1::2] *= wb[1]
+    out[1::2, ::2] *= wb[3]
+    out[1::2, 1::2] *= wb[2]
+    return out
+
+
 def decimate_2x2(image: NDArray[np.float32]) -> NDArray[np.float32]:
     """Average 2x2 blocks and apply a separable binomial filter."""
     gray = (

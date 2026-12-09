@@ -18,12 +18,8 @@ public:
     Halide::Expr width = input.dim(0).extent();
     Halide::Expr height = input.dim(1).extent();
     Halide::Func bounded = Halide::BoundaryConditions::repeat_edge(input);
-    gx(x, y) = (bounded(x - 2, y) - 8.0f * bounded(x - 1, y) +
-                8.0f * bounded(x + 1, y) - bounded(x + 2, y)) /
-               12.0f;
-    gy(x, y) = (bounded(x, y - 2) - 8.0f * bounded(x, y - 1) +
-                8.0f * bounded(x, y + 1) - bounded(x, y + 2)) /
-               12.0f;
+    gx(x, y) = 0.5f * (bounded(x + 1, y) - bounded(x - 1, y));
+    gy(x, y) = 0.5f * (bounded(x, y + 1) - bounded(x, y - 1));
 
     // tx and ty index non-overlapping tiles; r indexes pixels inside one tile.
     Halide::RDom r(0, ts, 0, ts, "r");
