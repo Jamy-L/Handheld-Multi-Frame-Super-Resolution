@@ -422,10 +422,16 @@ def process(burst_path: Path | str, config: Config) -> tuple[NDArray, NDArray]:
                 config.noise_model.alpha, config.noise_model.beta
             )
         )
-    else:
+    elif dng_stack.alpha is not None and dng_stack.beta is not None:
         # Extract alpha and beta from the DNG tags.
         config.noise_model.alpha = dng_stack.alpha
         config.noise_model.beta = dng_stack.beta
+    elif config.force_snr is None or config.requires_noise_lut:
+        raise ValueError(
+            "DNG does not contain a NoiseProfile (0xC761) tag; "
+            "provide --noise-model.alpha and --noise-model.beta "
+            "(or pass --force-snr and disable noise correction)."
+        )
 
     #### Estimating ref image SNR
     if config.force_snr is None:
