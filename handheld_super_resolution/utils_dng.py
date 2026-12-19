@@ -66,8 +66,8 @@ class DNGStack:
     white_balance: np.ndarray
     white_level: int
     black_levels: np.ndarray
-    alpha: tuple[float, float, float, float]
-    beta: tuple[float, float, float, float]
+    alpha: tuple[float, float, float, float] | None
+    beta: tuple[float, float, float, float] | None
     photometric_interpretation: int | None = None
 
     @property
@@ -218,7 +218,14 @@ def load_dng_burst(burst_path: str | Path) -> DNGStack:
     iso = max(100, iso)
     iso = min(3200, iso)
 
-    alpha, beta = noise_profile_from_tags(tags)
+    if "Image Tag 0xC761" in tags:
+        alpha, beta = noise_profile_from_tags(tags)
+    else:
+        warnings.warn(
+            "DNG does not contain a NoiseProfile (0xC761) tag; "
+            "pass --noise-model.alpha and --noise-model.beta."
+        )
+        alpha = beta = None
 
     assert (type_ := type(ref_raw[0, 0])) == (y := type(raw_comp[0, 0, 0])), (
         f"Reference and comp images should have the same data type, got {type_} and {y}."
